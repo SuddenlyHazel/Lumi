@@ -1,0 +1,48 @@
+# Rust build output and a release binary copied to the project root
+/target/
+/lumi
+
+# Web studio and guest dependencies
+node_modules/
+/web/dist/
+/web/.vite/
+*.tsbuildinfo
+
+# Playwright output
+/web/test-results/
+/web/playwright-report/
+/web/blob-report/
+/web/playwright/.cache/
+
+# Python guest tools and tests
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+.pytest_cache/
+
+# Lumi workspaces, private backups and local releases
+.lumi/
+.lumi-*/
+*.sqlite*
+bus-keys/
+
+# Workspace files when Lumi runs with --data-dir .
+/machines/
+/lifecycle/
+/preview-port
+
+# Local configuration and credentials
+.env
+.env.*
+!.env.example
+openai-key
+oidc-secret
+*.key
+*.pem
+
+# Logs and local editor files
+*.log
+*.swp
+*~
+.DS_Store

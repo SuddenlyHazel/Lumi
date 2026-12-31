@@ -1,0 +1,9 @@
+#!/bin/sh
+# Rewrite only the two public upstream submodule URLs for this invocation.
+set -eu
+slot=${GIT_CONFIG_COUNT:-0}
+export "GIT_CONFIG_KEY_${slot}=url.https://github.com/smol-machines/.insteadOf"
+export "GIT_CONFIG_VALUE_${slot}=git@github.com:smol-machines/"
+export GIT_CONFIG_COUNT=$((slot + 1))
+export GIT_LFS_SKIP_SMUDGE=1
+exec cargo "$@"

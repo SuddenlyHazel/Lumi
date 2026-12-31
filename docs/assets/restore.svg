@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 303" width="960" height="303" role="img" aria-labelledby="title desc">
+  <title id="title">How Undo affects the task list</title>
+  <desc id="desc">Version 1 has an Add task button and one task, “Buy tea”. Renaming the button to New task creates version 2. Adding “Call Sam” changes the list. Restoring version 1 creates version 3 with the Add task button and both tasks.</desc>
+  <defs>
+    <style>
+      text { font: 18px Arial, "Liberation Sans", sans-serif; text-anchor: middle; fill: #172635 }
+      .label { font-weight: bold; text-anchor: start }
+      .version { font-weight: bold; fill: #134e7c }
+      .code { fill: #ecf4fa; stroke: #4176a2; stroke-width: 1.5 }
+      .data { fill: #f6f8fa; stroke: #516477; stroke-width: 1.5 }
+    </style>
+    <marker id="arrow" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#155b94"/></marker>
+  </defs>
+  <rect width="960" height="303" fill="#fff"/>
+  <g id="actions">
+    <text x="17" y="39" class="label">Action</text>
+    <text x="254" y="39">Add “Buy tea”</text>
+    <text x="452" y="39">Rename button</text>
+    <text x="650" y="39">Add “Call Sam”</text>
+    <text x="848" y="39">Undo the rename</text>
+    <path d="M12 57H948" stroke="#a5b1bd"/>
+    <path d="M353 13V286M551 13V286M749 13V286" stroke="#a5b1bd" stroke-dasharray="4 4"/>
+  </g>
+  <g id="source">
+    <text x="17" y="118" class="label">Button label</text>
+    <rect class="code" x="161" y="73" width="186" height="78"/>
+    <rect class="code" x="359" y="73" width="384" height="78"/>
+    <rect class="code" x="755" y="73" width="186" height="78"/>
+    <text x="254" y="104" class="version">Version 1</text>
+    <text x="254" y="132">Add task</text>
+    <text x="551" y="104" class="version">Version 2</text>
+    <text x="551" y="132">New task</text>
+    <text x="848" y="104" class="version">Version 3</text>
+    <text x="848" y="132">Add task</text>
+    <path d="M254 152V181H848V153" stroke="#155b94" stroke-width="2" fill="none" marker-end="url(#arrow)"/>
+    <rect x="426" y="165" width="250" height="31" fill="#fff"/>
+    <text x="551" y="187" class="version">Code from version 1</text>
+  </g>
+  <g id="records">
+    <text x="17" y="254" class="label">Saved tasks</text>
+    <rect class="data" x="161" y="211" width="384" height="75"/>
+    <rect class="data" x="557" y="211" width="384" height="75"/>
+    <text x="353" y="254">Buy tea</text>
+    <text x="749" y="254">Buy tea, Call Sam</text>
+  </g>
+</svg>

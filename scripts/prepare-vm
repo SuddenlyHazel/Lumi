@@ -1,0 +1,26 @@
+#!/bin/sh
+# Compile-time input only. No installation or VM startup happens during the build.
+set -eu
+cd "$(dirname "$0")/.."
+id=smolvm-1.46.5-linux-x86_64
+sha=809d95cf62c92e845305c5e56014f30b933f8ffb47e624c7738bcb9580e094ba
+mkdir -p target/downloads
+archive="target/downloads/$id.tar.gz"
+out="target/$id.tgz"
+tmp=$(mktemp -d target/vm.XXXXXXXX)
+trap 'rm -rf -- "$tmp"' EXIT
+if ! test -f "$archive"; then
+    curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 \
+      "https://github.com/smol-machines/smolvm/releases/download/v1.46.5/$id.tar.gz" -o "$tmp/download"
+    echo "$sha  $tmp/download" | sha256sum --check
+    mv "$tmp/download" "$archive"
+fi
+echo "$sha  $archive" | sha256sum --check
+if [ -s "$out" ] && [ "$out" -nt "$archive" ] && [ "$out" -nt scripts/prepare-vm ]; then exit 0; fi
+tar --extract --gzip --file="$archive" --directory="$tmp" --strip-components=1 \
+    "$id/lib/libkrun.so" "$id/lib/libkrunfw.so.5.5.0" "$id/agent-rootfs" \
+    "$id/overlay-template.ext4.zst" "$id/storage-template.ext4.zst"
+mv "$tmp/lib/libkrunfw.so.5.5.0" "$tmp/lib/libkrunfw.so.5"
+tar --create --gzip --file="$tmp/runtime.tgz" --sort=name --mtime=@0 --owner=0 --group=0 \
+    --directory="$tmp" lib agent-rootfs overlay-template.ext4.zst storage-template.ext4.zst
+mv "$tmp/runtime.tgz" "$out"

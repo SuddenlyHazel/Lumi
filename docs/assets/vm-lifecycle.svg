@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 364" width="960" height="364" role="img" aria-labelledby="title desc">
+  <title id="title">When Lumi starts, suspends, or stops a draft VM</title>
+  <desc id="desc">Lumi suspends the VM after 15 minutes of inactivity by default. You can also select Suspend or Stop. Opening a preview or sending a chat message can start either VM. A TCP connection or UDP datagram from another app can wake a sleeping VM. A stopped VM stays stopped when another app tries to connect.</desc>
+  <defs>
+    <style>
+      text { font: 17px Arial, "Liberation Sans", sans-serif; fill: #172635; text-anchor: middle }
+      .heading { font-size: 21px; font-weight: bold }
+      .node { fill: #f6f8fa; stroke: #516477; stroke-width: 1.5 }
+      .action { stroke: #243b50; stroke-width: 1.8; fill: none; marker-end: url(#end) }
+      .wake { stroke: #155b94; stroke-width: 2; fill: none; marker-end: url(#blue) }
+      .blue { fill: #155b94; font-weight: bold }
+    </style>
+    <marker id="end" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#243b50"/></marker>
+    <marker id="blue" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#155b94"/></marker>
+  </defs>
+  <rect width="960" height="364" fill="#fff"/>
+  <g id="states">
+    <rect class="node" x="14" y="69" width="224" height="119"/>
+    <text class="heading" x="126" y="105">VM sleeping</text>
+    <text x="126" y="137">Processes pause</text>
+    <text x="126" y="162">Memory stays on disk</text>
+    <rect x="368" y="69" width="224" height="119" fill="#ecf4fa" stroke="#4176a2" stroke-width="1.5"/>
+    <text class="heading" x="480" y="105">VM running or idle</text>
+    <text x="480" y="137">The app server can</text>
+    <text x="480" y="162">restart inside the VM</text>
+    <rect class="node" x="722" y="69" width="224" height="119"/>
+    <text class="heading" x="834" y="105">VM stopped</text>
+    <text x="834" y="137">All processes exit</text>
+    <text x="834" y="162">Files remain on disk</text>
+  </g>
+  <g id="manual-or-automatic">
+    <path class="action" d="M417 68V44H126V67"/>
+    <text x="272" y="31">Suspend or idle timeout (default 15 minutes)</text>
+    <path class="action" d="M543 68V44H834V67"/>
+    <text x="689" y="31">Stop</text>
+    <path class="action" d="M126 190V235H834V190"/>
+    <rect x="440" y="220" width="80" height="28" fill="#fff"/>
+    <text x="480" y="241">Stop</text>
+  </g>
+  <g id="on-demand">
+    <path class="wake" d="M240 139H366"/>
+    <text class="blue" x="303" y="125">Resume</text>
+    <path class="wake" d="M720 139H594"/>
+    <text class="blue" x="657" y="125">Start</text>
+    <text class="blue" x="480" y="282">Opening the preview or sending a chat message can start a sleeping or stopped VM.</text>
+    <text x="480" y="311">A TCP connection or UDP datagram from another app can wake only a sleeping VM.</text>
+    <text x="480" y="340">Opening History or checking Network leaves the VM in its current state.</text>
+  </g>
+</svg>

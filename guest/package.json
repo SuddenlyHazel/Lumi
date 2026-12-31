@@ -1,0 +1,10 @@
+{
+  "name": "lumi-guest-tools",
+  "version": "0.1.0",
+  "private": true,
+  "dependencies": {
+    "@earendil-works/pi-ai": "1.12.0",
+    "@earendil-works/pi-coding-agent": "1.12.0",
+    "playwright": "1.66.1"
+  }
+}

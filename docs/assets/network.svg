@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 466" width="960" height="466" role="img" aria-labelledby="title desc">
+  <title id="title">How the meter reaches the monitor on one Lumi host</title>
+  <desc id="desc">The meter connects to a local alias in its VM. Each VM has its own bridge. Lumi connects to the bridges through SmolVM port forwards. The two Iroh endpoints communicate directly on the host. Lumi checks the service and wakes the monitor if needed before passing data to the monitor’s local listener.</desc>
+  <defs>
+    <style>
+      text { font: 18px Arial, "Liberation Sans", sans-serif; fill: #172635; text-anchor: middle }
+      .heading { font-size: 21px; font-weight: bold }
+      .detail { font-size: 16px; fill: #3e5365 }
+      .boundary { fill: #f6f8fa; stroke: #a5b1bd }
+      .node { fill: #fff; stroke: #516477; stroke-width: 1.5 }
+      .route { stroke: #155b94; stroke-width: 2; marker-start: url(#left); marker-end: url(#right) }
+    </style>
+    <marker id="left" viewBox="0 0 10 10" refX="0" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M10 0 0 5 10 10Z" fill="#155b94"/></marker>
+    <marker id="right" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#155b94"/></marker>
+  </defs>
+  <rect width="960" height="466" fill="#fff"/>
+  <rect class="boundary" x="22" y="12" width="406" height="223"/>
+  <rect class="boundary" x="532" y="12" width="406" height="223"/>
+  <rect class="boundary" x="22" y="290" width="916" height="164"/>
+  <g id="meter">
+    <text class="heading" x="225" y="43">Meter VM</text>
+    <rect class="node" x="45" y="59" width="360" height="64"/>
+    <text x="225" y="85">Node.js client</text>
+    <text class="detail" x="225" y="109">UDP to sensor.lumi:19000</text>
+    <path class="route" d="M225 125V156"/>
+    <rect class="node" x="45" y="158" width="360" height="62"/>
+    <text x="225" y="183">Guest bridge</text>
+    <text class="detail" x="225" y="206">Receives a packet on the local alias</text>
+    <path class="route" d="M225 222V335"/>
+    <text class="detail" x="328" y="267">SmolVM TCP link</text>
+  </g>
+  <g id="monitor">
+    <text class="heading" x="735" y="43">Monitor VM</text>
+    <rect class="node" x="555" y="59" width="360" height="64"/>
+    <text x="735" y="85">Python service</text>
+    <text class="detail" x="735" y="109">UDP on 127.0.0.1:9000</text>
+    <path class="route" d="M735 125V156"/>
+    <rect class="node" x="555" y="158" width="360" height="62"/>
+    <text x="735" y="183">Guest bridge</text>
+    <text class="detail" x="735" y="206">Waits for the service to bind its port</text>
+    <path class="route" d="M735 222V335"/>
+    <text class="detail" x="632" y="267">SmolVM TCP link</text>
+  </g>
+  <g id="local-transport">
+    <text class="heading" x="480" y="321">Lumi host</text>
+    <rect class="node" x="45" y="337" width="360" height="62"/>
+    <text x="225" y="362">Meter’s Iroh endpoint</text>
+    <text class="detail" x="225" y="385">Meter’s machine key</text>
+    <path class="route" d="M407 368H553"/>
+    <text class="detail" x="480" y="356">QUIC</text>
+    <text class="detail" x="480" y="391">Loopback</text>
+    <rect class="node" x="555" y="337" width="360" height="62"/>
+    <text x="735" y="362">Monitor’s Iroh endpoint</text>
+    <text class="detail" x="735" y="385">Monitor’s machine key</text>
+    <text x="480" y="433">Lumi checks the route and wakes a sleeping monitor before forwarding the packet.</text>
+  </g>
+</svg>

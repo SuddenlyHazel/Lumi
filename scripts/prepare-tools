@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Produce the one embedded, root-relative Debian toolchain archive at build time.
+# Keep the Docker context independent of local files, credentials and projects.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+out=target/lumi-tools.tar.zst
+inputs=(Containerfile package.json package-lock.json check.mjs)
+mkdir -p target
+digest=$({ sha256sum scripts/prepare-tools; cd guest; sha256sum "${inputs[@]}"; } | sha256sum)
+if [[ -s "$out" && -f "$out.inputs" && "$(cat "$out.inputs")" == "$digest" ]]; then
+    exit 0
+fi
+tmp=$(mktemp -d target/lumi-tools.XXXXXXXX)
+trap 'rm -r -- "$tmp"' EXIT
+
+image=$(tar -C guest -cf - "${inputs[@]}" | docker build --quiet --platform=linux/amd64 -f Containerfile -)
+# Test as the unprivileged guest account without Docker's environment layer.
+docker run --rm --network none --cap-drop ALL --shm-size=192m \
+    --entrypoint /usr/bin/env "$image" -i /usr/local/bin/lumi-env node /opt/lumi/check.mjs
+
+# Numeric ownership preserves the writable home, workspace and Python venv.
+# The VM supplies the real kernel mounts and resolver files when it boots.
+docker run --rm --network none --read-only --user 0:0 --cap-drop ALL --cap-add DAC_OVERRIDE \
+    --entrypoint /bin/tar "$image" --create --sort=name --mtime=@0 --numeric-owner \
+    --one-file-system --directory=/ --exclude='./.dockerenv' --exclude='./etc/hostname' \
+    --exclude='./etc/hosts' --exclude='./etc/resolv.conf' --exclude='./var/log/*' \
+    --exclude='./dev/*' --exclude='./proc/*' --exclude='./sys/*' --exclude='__pycache__' . \
+    | zstd --quiet -T4 -5 -o "$tmp/tools.tar.zst"
+printf '%s\n' "$digest" > "$tmp/inputs"
+mv "$tmp/tools.tar.zst" "$out"
+mv "$tmp/inputs" "$out.inputs"

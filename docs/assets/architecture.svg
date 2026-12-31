@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 378" width="960" height="378" role="img" aria-labelledby="title desc">
+  <title id="title">App and chat requests during an edit</title>
+  <desc id="desc">The host forwards app requests to port 8080 in the project’s virtual machine. Pi edits the files in that same machine and sends model requests through the host. The app server runs independently of Pi.</desc>
+  <defs>
+    <style>
+      text { font: 18px Arial, "Liberation Sans", sans-serif; fill: #172635; text-anchor: middle }
+      .heading { font-size: 21px; font-weight: bold }
+      .detail { font-size: 16px; fill: #3e5365 }
+      .boundary { fill: #f6f8fa; stroke: #a5b1bd }
+      .node { fill: #fff; stroke: #516477; stroke-width: 1.5 }
+      .route { stroke: #155b94; stroke-width: 2; marker-start: url(#left); marker-end: url(#right) }
+    </style>
+    <marker id="left" viewBox="0 0 10 10" refX="0" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M10 0 0 5 10 10Z" fill="#155b94"/></marker>
+    <marker id="right" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#155b94"/></marker>
+  </defs>
+  <rect width="960" height="378" fill="#fff"/>
+  <g class="boundary">
+    <rect x="22" y="12" width="236" height="250"/>
+    <rect x="362" y="12" width="236" height="250"/>
+    <rect x="702" y="12" width="236" height="250"/>
+  </g>
+  <g>
+    <text class="heading" x="140" y="46">Your browser</text>
+    <text class="heading" x="480" y="46">Lumi host</text>
+    <text class="heading" x="820" y="46">Project VM</text>
+  </g>
+  <g id="app-traffic">
+    <rect class="node" x="32" y="66" width="216" height="76"/>
+    <text x="140" y="99">Live app</text>
+    <text class="detail" x="140" y="123">Preview or separate tab</text>
+    <path class="route" d="M250 104H370"/>
+    <text class="detail" x="310" y="89">Requests</text>
+    <text class="detail" x="310" y="127">WebSockets</text>
+    <rect class="node" x="372" y="66" width="216" height="76"/>
+    <text x="480" y="99">App proxy</text>
+    <text class="detail" x="480" y="123">Routes by app address</text>
+    <path class="route" d="M590 104H710"/>
+    <text class="detail" x="650" y="89">Port 8080</text>
+    <rect class="node" x="712" y="66" width="216" height="76"/>
+    <text x="820" y="99">App server</text>
+    <text class="detail" x="820" y="123">Runs the project code</text>
+  </g>
+  <g id="chat-traffic">
+    <rect class="node" x="32" y="166" width="216" height="76"/>
+    <text x="140" y="199">Studio</text>
+    <text class="detail" x="140" y="223">Chat and activity</text>
+    <path class="route" d="M250 204H370"/>
+    <text class="detail" x="310" y="189">Messages</text>
+    <rect class="node" x="372" y="166" width="216" height="76"/>
+    <text x="480" y="199">Chat service</text>
+    <text class="detail" x="480" y="223">Saves chat and commit IDs</text>
+    <path class="route" d="M590 204H710"/>
+    <text class="detail" x="650" y="189">Instructions</text>
+    <text class="detail" x="650" y="227">Results</text>
+    <rect class="node" x="712" y="166" width="216" height="76"/>
+    <text x="820" y="199">Pi coding agent</text>
+    <text class="detail" x="820" y="223">Edits files in a Git checkout</text>
+    <path class="route" d="M480 244V307"/>
+    <text class="detail" x="555" y="289">Model requests</text>
+    <rect class="node" x="372" y="309" width="216" height="54"/>
+    <text x="480" y="343">OpenAI</text>
+  </g>
+</svg>

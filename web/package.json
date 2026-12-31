@@ -1,0 +1,36 @@
+{
+  "name": "lumi-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "^22.13.0 || >=24.0.0"
+  },
+  "scripts": {
+    "dev": "vite",
+    "check": "svelte-check --tsconfig ./tsconfig.json",
+    "build": "vite build && vite build --config runtime.config.ts",
+    "test:e2e": "playwright test",
+    "format": "prettier --write src tests *.ts *.js index.html",
+    "format:check": "prettier --check src tests *.ts *.js index.html"
+  },
+  "dependencies": {
+    "@carbon/web-components": "2.70.0",
+    "@fontsource-variable/dm-sans": "6.0.2",
+    "@fontsource-variable/fraunces": "6.0.3",
+    "@fontsource/ibm-plex-sans": "6.0.2",
+    "@lucide/svelte": "0.577.0",
+    "echarts": "6.1.0",
+    "svelte": "5.64.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.1",
+    "@sveltejs/vite-plugin-svelte": "7.4.0",
+    "@types/node": "24.19.5",
+    "prettier": "3.10.3",
+    "prettier-plugin-svelte": "4.2.0",
+    "svelte-check": "4.8.2",
+    "typescript": "6.0.3",
+    "vite": "8.4.6"
+  }
+}

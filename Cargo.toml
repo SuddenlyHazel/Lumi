@@ -1,0 +1,82 @@
+[package]
+name = "lumi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+description = "Self-hosted app builder"
+license = "MIT"
+publish = false
+
+[features]
+default = ["microvm"]
+microvm = [
+    "dep:iroh", "dep:smolvm", "dep:tar", "dep:zstd",
+    "dep:reqwest", "dep:secrecy", "dep:chacha20poly1305",
+    "dep:tokio-stream", "dep:hyper", "dep:hyper-util", "dep:opentelemetry-http",
+]
+
+[dependencies]
+# One host process, HTTP and asset delivery
+# The studio also creates and reads machine identities without a VM runtime.
+iroh-base = { version = "=1.7.0", default-features = false, features = ["key"] }
+data-encoding = "2"
+data-encoding-macro = "0.1"
+iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring"], optional = true }
+similar = "3.3"
+zstd = { version = "0.14.6", optional = true }
+hyper = { version = "1", features = ["client", "http1"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio"], optional = true }
+anyhow = "1"
+cfg-if = "1"
+thiserror = "2"
+tempfile = "3"
+axum = { version = "0.8", features = ["ws"] }
+clap = { version = "4", features = ["derive", "env"] }
+include_dir = "0.7"
+mime_guess = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net", "io-util", "io-std", "sync", "process", "time"] }
+tokio-stream = { version = "0.1", optional = true }
+tower-http = { version = "0.7", features = ["set-header"] }
+http-body = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+tracing-opentelemetry = { version = "0.34", default-features = false }
+opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
+opentelemetry-http = { version = "0.33", default-features = false, optional = true }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client", "reqwest-rustls"] }
+
+# Application data, sessions and model gateway
+rusqlite = { version = "0.41", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+reqwest = { optional = true, version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
+secrecy = { version = "0.10", optional = true }
+chacha20poly1305 = { version = "0.11", optional = true }
+sha2 = "0.11"
+hex = "0.4"
+openidconnect = { version = "4", default-features = false, features = ["reqwest", "rustls-tls"] }
+
+# Guest agents and host-provided tools
+rmcp = { version = "3.17", default-features = false, features = ["server", "macros", "transport-io"] }
+# SmolVM v1.46.5 with source-preserving ingress for detached guests.
+smolvm = { git = "https://github.com/SuddenlyHazel/smolvm", rev = "94088d70004550b0b49d71cea937d3549b87833d", optional = true }
+tar = { version = "0.4", optional = true }
+flate2 = "1"
+ext4-view = { version = "1.0", features = ["std"] }
+gix-pack = { version = "0.78", default-features = false, features = ["sha1"] }
+gix-hash = { version = "0.29", features = ["sha1"] }
+gix-object = { version = "0.67", features = ["sha1"] }
+gix-zlib = "0.4.1"
+
+[dev-dependencies]
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["trace", "gen-tonic-messages"] }
+prost = "0.14"
+tower = { version = "0.5", features = ["util"] }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = true

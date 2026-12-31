@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 674" width="960" height="674" role="img" aria-labelledby="title desc">
+  <title id="title">How Pi edits a running app</title>
+  <desc id="desc">Lumi captures a checkpoint of the project VM. Pi uses the host to request model responses and edits the project files in the same VM. The studio can refresh the preview during an edit. The VM commits source changes in Git. The host saves the commit ID with the chat and acknowledges the save.</desc>
+  <defs>
+    <style>
+      text { font: 17px Arial, "Liberation Sans", sans-serif; fill: #172635; text-anchor: middle }
+      .actor { font-size: 19px; font-weight: bold }
+      .guide { stroke: #93a2b2; stroke-dasharray: 5 5; fill: none }
+      .message { stroke: #243b50; stroke-width: 1.8; marker-end: url(#arrow); fill: none }
+      .reply { stroke-dasharray: 6 4 }
+      .label { paint-order: stroke; stroke: #fff; stroke-width: 6; stroke-linejoin: round }
+      .note { fill: #155b94; font-weight: bold }
+    </style>
+    <marker id="arrow" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#243b50"/></marker>
+  </defs>
+  <rect width="960" height="674" fill="#fff"/>
+  <g id="participants">
+    <rect x="12" y="12" width="936" height="46" fill="#eef2f6"/>
+    <text x="90" y="42" class="actor">Studio</text>
+    <text x="298" y="42" class="actor">Lumi host</text>
+    <text x="575" y="42" class="actor">Project VM</text>
+    <text x="865" y="42" class="actor">OpenAI</text>
+    <path class="guide" d="M90 58V661M298 58V661M575 58V661M865 58V661"/>
+  </g>
+  <g id="request">
+    <path class="message" d="M90 96H296"/>
+    <text x="194" y="86">Request an edit</text>
+    <path class="message" d="M298 133H573"/>
+    <text x="437" y="123">Capture a checkpoint</text>
+    <path class="message" d="M298 170H573"/>
+    <text x="437" y="160">Open the project’s Pi session</text>
+  </g>
+  <g id="model-loop">
+    <rect x="35" y="200" width="890" height="263" stroke="#46749e" stroke-width="1.5" fill="none"/>
+    <rect x="113" y="189" width="166" height="22" fill="#fff"/>
+    <text class="note" x="196" y="205">Repeat as needed</text>
+    <path class="message" d="M575 239H300"/>
+    <text x="437" y="229">Pi sends context or results</text>
+    <path class="message" d="M298 274H863"/>
+    <text class="label" x="581" y="264">Request a model response</text>
+    <path class="message reply" d="M865 309H300"/>
+    <text class="label" x="581" y="299">Tool call or answer</text>
+    <path class="message" d="M298 344H573"/>
+    <text x="437" y="334">Forward the response to Pi</text>
+    <path class="message" d="M575 358H597V388H577"/>
+    <text x="725" y="379">Run tools on the live app</text>
+    <path class="message reply" d="M575 415H300"/>
+    <text x="437" y="405">Report activity and edits</text>
+    <path class="message reply" d="M298 448H92"/>
+    <text x="194" y="438">Update the preview</text>
+  </g>
+  <g id="save">
+    <path class="message" d="M575 481H597V511H577"/>
+    <text x="725" y="502">Commit changes in Git</text>
+    <path class="message reply" d="M575 546H300"/>
+    <text x="437" y="536">Return commit ID and status</text>
+    <path class="message" d="M298 559H320V589H300"/>
+    <text x="443" y="580">Save chat and commit ID</text>
+    <path class="message" d="M298 620H573"/>
+    <text x="437" y="610">Acknowledge the save</text>
+    <path class="message reply" d="M298 655H92"/>
+    <text x="194" y="645">Show the result</text>
+  </g>
+</svg>
