@@ -144,3 +144,100 @@ class Publication(DraftFixture):
         self.assertFalse((self.published / "node_modules/bad").exists())
         self.assertFalse((self.published / "lumi.json").exists())
         self.assert_live(broken["commit"], "Broken")
+
+    def test_build_only_packages_declared_outputs_of_the_saved_tree(self):
+        config = {"build": """
+            set -e
+            mkdir -p target/release site/dist/sub/empty
+            cp index.html target/release/server
+            chmod +x target/release/server
+            echo changed > index.html
+            echo '{}' > lumi.json
+            echo tmp > target/release/cache
+            printf '\\000ok' > site/dist/sub/file
+            ln -s sub/file site/dist/link
+            echo private > site/dist/.env
+            mkdir site/dist/.git
+            echo private > site/dist/.git/config
+        """, "artifacts": ["target/release/server", "site/dist/"]}
+        saved = self.finish({"index.html": "Saved", "lumi.json": json.dumps(config),
+                             "target/other": "cache", "site/dist/obsolete": "old"})
+        self.write({"index.html": "Changed", "lumi.json": "{}", "target/release/server": "Old"})
+        export = project.operation("export", saved)
+        self.assert_live(saved["commit"], "Changed")
+        self.assertEqual((self.live / "target/release/server").read_text(), "Old")
+        self.assertEqual(project.tracked(), ["index.html", "lumi.json"])
+        self.assertFalse(project.has_commit(export["commit"]))
+        self.install(export)
+        binary = self.published / "target/release/server"
+        self.assertTrue(os.access(binary, os.X_OK))
+        self.assertEqual(binary.read_text(), "Saved")
+        self.assertEqual((self.published / "index.html").read_text(), "Saved")
+        self.assertEqual(json.loads((self.published / "lumi.json").read_text()), config)
+        dist = self.published / "site/dist"
+        self.assertEqual((dist / "link").read_bytes(), b"\0ok")
+        self.assertTrue((dist / "sub/empty").is_dir())
+        for name in ("site/dist/obsolete", "site/dist/.env", "site/dist/.git", "target/release/cache"):
+            self.assertFalse((self.published / name).exists())
+
+    def test_prebuilt_folders_are_replaced_and_can_roll_back(self):
+        config = json.dumps({"artifacts": ["bin/my tool", "assets/"]})
+        saved = self.finish({"lumi.json": config, "bin/my tool": "one",
+                             "assets/sub/obsolete": "old", "assets/.gitignore": "*"})
+        self.assertEqual(project.tracked(), ["index.html", "lumi.json"])
+        first = self.install(project.operation("export", saved))
+        dist = self.published / "assets"
+        (dist / "untracked").write_text("stale")
+        self.assertEqual((dist / "sub/obsolete").read_text(), "old")
+        (self.live / "assets/sub/obsolete").unlink()
+        self.write({"bin/my tool": "two", "assets/new": "fresh"})
+        second = self.install(project.operation("export", saved), first["commit"])
+        self.assertFalse((dist / "untracked").exists())
+        self.assertFalse((dist / "sub/obsolete").exists())
+        self.assertEqual((self.published / "bin/my tool").read_text(), "two")
+        self.assertEqual((dist / "new").read_text(), "fresh")
+        self.release(first)
+        self.assertFalse((dist / "new").exists())
+        self.assertEqual((dist / "sub/obsolete").read_text(), "old")
+        self.release(second)
+        self.assertFalse((dist / "sub/obsolete").exists())
+        self.assertEqual((dist / "new").read_text(), "fresh")
+        self.install(project.operation("export", self.initial), second["commit"])
+        self.assertFalse(dist.exists())
+
+    def test_missing_or_failed_build_cannot_reuse_stale_outputs(self):
+        self.write({"dist/server": "stale"})
+        for command in ["true", "echo error >&2; exit 1"]:
+            state = self.finish({"lumi.json": json.dumps({"build": command, "artifacts": ["dist/server"]})})
+            with self.assertRaises((ValueError, FileNotFoundError)):
+                project.operation("export", state)
+            self.assertTrue((self.data / "lumi-build.log").read_text())
+            self.assertEqual((self.live / "dist/server").read_text(), "stale")
+
+    def test_empty_artifact_folder_survives_a_cold_start(self):
+        saved = self.finish({"lumi.json": '{"build":"mkdir empty","artifacts":["empty/"]}'})
+        accepted = self.install(project.operation("export", saved))
+        empty = self.published / "empty"
+        empty.rmdir()
+        self.release(accepted)
+        self.assertTrue(empty.is_dir())
+
+    def test_rejected_update_restores_binary_and_drops_candidate_assets(self):
+        config = {"artifacts": ["bin/tool", "dist/"]}
+        saved = self.finish({"lumi.json": json.dumps(config), "bin/tool": "original",
+                             "dist/version": "one"})
+        first = self.install(project.operation("export", saved))
+        self.write({"bin/tool": "candidate", "dist/extra": "extra"})
+        second = project.operation("export", saved)
+        self.refresh.side_effect = project.LaunchError()
+        with self.assertRaises(project.LaunchError):
+            self.install(second, first["commit"])
+        self.assertEqual((self.published / "bin/tool").read_text(), "original")
+        self.assertFalse((self.published / "dist/extra").exists())
+
+    def test_tracked_prebuilt_files_must_match_the_selected_version(self):
+        self.finish({"assets/template": "saved"})
+        selected = self.finish({"lumi.json": '{"artifacts":["assets/"]}'})
+        self.write({"assets/template": "unsaved"})
+        with self.assertRaises(subprocess.CalledProcessError):
+            project.operation("export", selected)

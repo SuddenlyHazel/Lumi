@@ -1,18 +1,20 @@
 """Transfer a saved tree once, then serve it from the publication's Git disk."""
 import base64
+import json
 import subprocess
 import uuid
 
+import artifacts
 import project
 
 
-def _bundle(*args, data=b""):
+def _bundle(*args, data=b"", cwd=None):
     # Keep the binary transfer on pipes. Even a killed installer leaves no
     # bundle file on the persistent disk.
     return subprocess.run(
         ["git", "--no-replace-objects", "-c", "core.hooksPath=/dev/null",
          "-c", "core.fsync=committed", "bundle", *args],
-        input=data, capture_output=True, check=True, timeout=45,
+        cwd=cwd, input=data, capture_output=True, check=True, timeout=45,
     ).stdout
 
 
@@ -23,15 +25,47 @@ def export_release(oid):
         raise ValueError("The selected commit has no app entry point")
     if any(entry.startswith("160000 ") for entry in project.git("ls-tree", "-rz", oid).split("\0")):
         raise ValueError("Include submodule files directly before publishing")
-    tree = project.git("rev-parse", oid + "^{tree}")
-    head = project.git("commit-tree", tree, "-m", "Published app")
-    ref = "refs/lumi/export/" + uuid.uuid4().hex
-    project.git("update-ref", ref, head)
     try:
-        payload = _bundle("create", "-", ref)
+        build, roots = artifacts.configuration(project.manifest(oid))
+        if roots:
+            with artifacts.stage(oid, build, roots) as (repo, empty):
+                return _export(repo, project.git("-C", repo, "write-tree"), empty)
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as error:
+        with (project.DATA / "lumi-build.log").open("a") as log:
+            print(error, file=log)
+        raise
+    return _export(project.ROOT, project.git("rev-parse", oid + "^{tree}"), [])
+
+
+def _export(repo, tree, empty):
+    # Git stores file modes and contents, but cannot check out empty folders.
+    # Keep those paths with this release so a restart needs only the commit.
+    message = "Published app"
+    if empty:
+        message += "\n\n" + json.dumps(empty)
+    head = project.git("-C", repo, "commit-tree", tree, "-F", "-", data=message.encode())
+    ref = "refs/lumi/export/" + uuid.uuid4().hex
+    project.git("-C", repo, "update-ref", ref, head)
+    try:
+        payload = _bundle("create", "-", ref, cwd=repo)
         return {"commit": head, "bundle": base64.b64encode(payload).decode("ascii")}
     finally:
-        project.git("update-ref", "-d", ref, head)
+        project.git("-C", repo, "update-ref", "-d", ref, head)
+
+
+def _folders(head, previous):
+    # A checkout removes stale tracked files. Also remove untracked leftovers
+    # in release-owned paths, including paths no longer declared by the app.
+    _, roots = artifacts.configuration(project.manifest(head))
+    old = artifacts.configuration(project.manifest(previous))[1] if previous != head else []
+    if previous != head and (roots or old):
+        project.git("--literal-pathspecs", "clean", "-ffdxq", "--", *roots, *old)
+    if roots:
+        for name in json.loads(project.git("log", "-1", "--format=%b", head) or "[]"):
+            folder = artifacts.path(name)
+            if not any(folder.is_relative_to(root) for root in roots):
+                raise ValueError("Unexpected empty artifact directory")
+            artifacts.make_directory(project.ROOT, folder)
 
 
 def _pin(oid):
@@ -45,7 +79,9 @@ def _checkout_saved(oid):
     project.require_commit(oid)
     _pin(oid)
     project.settle_packages(oid)
+    previous = project.git("rev-parse", "HEAD")
     project.git("reset", "--hard", oid)
+    _folders(oid, previous)
 
 
 def _install(head, bundle, previous):
@@ -66,11 +102,13 @@ def _install(head, bundle, previous):
     _pin(head)
     try:
         project.git("restore", "--source", head, "--worktree", "--staged", "--", ".")
+        _folders(head, base)
         with project.dependencies(base, head, publishing=True):
             project.refresh("publish")
             project.git("update-ref", "HEAD", head, base)
     except Exception:
         project.git("reset", "--hard", base)
+        _folders(base, head)
         # The host restarts the accepted release after disconnecting the staged network.
         raise
 

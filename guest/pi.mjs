@@ -30,6 +30,13 @@ Keep records, uploads and databases in /data. Packages installed with npm or pip
 The owner can publish saved Git files to a separate VM. It starts without draft data, installed
 packages or connection grants. Record dependencies in package.json, package-lock.json or requirements.txt
 at the project root, or use lumi.json's install command for custom setup and builds.
+For compiled apps, declare release outputs in lumi.json, e.g.
+{"build":"cargo build --release","artifacts":["target/release/server"],"start":"./target/release/server"}.
+List only outputs the build creates. Publish runs build in a clean copy of the saved source in this
+draft, with the draft's tools. Install any project dependencies needed there as part of the build.
+Run the build yourself in /workspace for preview. Keep compiler caches and outputs out of Git.
+Artifact paths are relative and include folders recursively. Without build, Lumi packages existing
+outputs. Bundle runtime libraries the published VM needs. Check /data/lumi-build.log on failure.
 Built-in records and files are shared by everyone using a published app. For private records,
 check the signed-in user's ID on the backend.
 The built-in server serves index.html and local assets. /lumi/carbon.js and /lumi/echarts.js

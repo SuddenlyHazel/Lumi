@@ -27,6 +27,7 @@ When you [publish](../README.md#publish-an-app), Lumi copies the saved version i
 | Part of your project | What the published app gets |
 | --- | --- |
 | Code | Files from the current saved version, including images and other binary assets. The draft’s Git history, brief, and chat stay private. |
+| Build outputs | The [files and folders declared in `artifacts`](apps.md#publish-a-compiled-app), including generated files ignored by Git. |
 | Packages | A fresh installation from the app’s [dependency files and setup command](apps.md#keep-dependencies-across-edits). |
 | Data | A separate `/data` directory for records, uploads, and databases. The app keeps it through updates and even if you unpublish. |
 | Connections | No access to the draft’s saved connections. Code that relies on a key from **Connections** will need a way to handle its absence. |
@@ -87,7 +88,7 @@ Lumi creates a code version when the agent changes tracked files. The **Rev.** n
 
 In the builder, select **Undo** to restore the previous code version. To choose an older version, open **History**, select a version, then choose the matching button, such as **Restore version 2**. Both actions [save the restored code as a new version](assets/restore.svg). If the restored app fails to start, Lumi keeps the current version.
 
-Lumi restores the [services](apps.md#declare-services-in-lumijson) and [dependencies](apps.md#keep-dependencies-across-edits) declared in that version. Your chat, saved connections, machine identity and current app data stay in place. To recover deleted records, use the app’s own undo feature or a [workspace backup](hosting.md#back-up-and-recover).
+If the saved version declares a [build command](apps.md#publish-a-compiled-app), Lumi rebuilds its outputs in the draft. Lumi restores the [services](apps.md#declare-services-in-lumijson) and [dependencies](apps.md#keep-dependencies-across-edits) declared in that version. Your chat, saved connections, machine identity and current app data stay in place. To recover deleted records, use the app’s own undo feature or a [workspace backup](hosting.md#back-up-and-recover).
 
 ## How long the app keeps running
 

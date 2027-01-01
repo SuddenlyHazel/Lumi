@@ -171,6 +171,7 @@ fn install(rt: &EmbeddedRuntime, name: &str) -> Result<()> {
         ],
     )?;
     const FILES: &[(&str, &[u8])] = &[
+        ("artifacts.py", include_bytes!("../guest/artifacts.py")),
         ("agent.mjs", include_bytes!("../guest/agent.mjs")),
         ("pi.mjs", include_bytes!("../guest/pi.mjs")),
         ("project.py", include_bytes!("../guest/project.py")),
@@ -431,7 +432,12 @@ pub fn operation(id: MachineId, action: Operation) -> Result<ExitCode> {
                 &rt,
                 name,
                 guest(&["python3", "-I", "-u", "/opt/lumi/project.py", action.into()]),
-                Duration::from_mins(3),
+                if matches!(action, Operation::Export | Operation::Restore) {
+                    // Allow a ten-minute draft build plus checkout and packaging.
+                    Duration::from_mins(13)
+                } else {
+                    Duration::from_mins(3)
+                },
             );
         }
         Operation::Services => {
@@ -572,8 +578,11 @@ fn worker_error(action: Operation, code: Option<i32>) -> ProjectError {
         );
     }
     match (action, code == Some(i32::from(GUEST_REJECTED))) {
+        (Operation::Export, true) => ProjectError::Conflict(
+            "Could not package this version. Check the build and artifacts in lumi.json and /data/lumi-build.log in the draft.",
+        ),
         (Operation::Restore, true) => ProjectError::Conflict(
-            "Could not restore this version. Check its dependencies and start command.",
+            "Could not restore this version. Check its dependencies, build and start command.",
         ),
         (Operation::Release, true) => ProjectError::Conflict(
             "Could not publish this version. Check dependencies, startup and service ports.",
