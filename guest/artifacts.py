@@ -54,7 +54,7 @@ def configuration(config):
     return build, roots
 
 
-def ignore_outputs():
+def ignore_outputs(exclude=None):
     """Keep previously generated files ignored even if a later edit drops the declaration."""
     manifest = project.ROOT / "lumi.json"
     if (manifest.is_symlink() or not manifest.is_file()
@@ -71,7 +71,8 @@ def ignore_outputs():
                 root = str(path(name))
                 # Anchor at the workspace root. Names are literal, including glob characters.
                 patterns.add("/" + "".join("\\" + c if c in "*?[] " else c for c in root))
-        exclude = project.ROOT / ".git/info/exclude"
+        if exclude is None:
+            exclude = project.ROOT / ".git/info/exclude"
         with exclude.open("a+") as stream:
             stream.seek(0)
             missing = patterns.difference(stream.read().splitlines())
@@ -79,13 +80,22 @@ def ignore_outputs():
                 stream.write("\n" + "\n".join(sorted(missing)) + "\n")
 
 
+class BuildFailed(ValueError):
+    def __init__(self, code):
+        super().__init__("The build command failed")
+        self.returncode = code
+
+
 def run(command, cwd):
-    with (project.DATA / "lumi-build.log").open("wb") as log:
+    # Replacing the log lets diagnostics distinguish this build from earlier
+    # output even when the new file has exactly the same length.
+    with tempfile.NamedTemporaryFile(dir=project.DATA, delete=False) as log:
+        os.replace(log.name, project.DATA / "lumi-build.log")
         with subprocess.Popen(["/bin/sh", "-c", command], cwd=cwd, start_new_session=True,
                               stdin=subprocess.DEVNULL, stdout=log, stderr=log) as proc:
             try:
-                if proc.wait(timeout=BUILD_TIMEOUT):
-                    raise ValueError("The build command failed")
+                if code := proc.wait(timeout=BUILD_TIMEOUT):
+                    raise BuildFailed(code)
             except subprocess.TimeoutExpired:
                 with suppress(ProcessLookupError):
                     os.killpg(proc.pid, signal.SIGKILL)
@@ -153,7 +163,10 @@ def collect(source, roots, destination):
     with directory(None, source) as fd:
         for root in roots:
             (destination / root).parent.mkdir(parents=True, exist_ok=True)
-            descend(fd, root, root.parts[:-1])
+            try:
+                descend(fd, root, root.parts[:-1])
+            except FileNotFoundError as error:
+                raise FileNotFoundError(f"Missing declared artifact: {root}") from error
     # Resolve only after copying, so unlisted draft files cannot satisfy a link.
     for link in links:
         validate_link(destination, link, roots)
@@ -185,7 +198,7 @@ def validate_link(base, link, roots):
 
 
 @contextmanager
-def stage(oid, build, roots):
+def stage(oid, build, roots, *, packaging=None):
     """Create an independent release index backed by the saved source objects."""
     with tempfile.TemporaryDirectory() as temp:
         repo = Path(temp) / "release"
@@ -202,6 +215,8 @@ def stage(oid, build, roots):
         else:
             # Prebuilt outputs may be ignored, but tracked inputs must still match the save.
             project.git("--literal-pathspecs", "diff", "--quiet", oid, "--", *roots)
+        if packaging:
+            packaging()
         empty = collect(source, roots, repo)
         project.git("-C", repo, "--literal-pathspecs", "rm", "-rqf", "--cached",
                     "--ignore-unmatch", "--", *roots)

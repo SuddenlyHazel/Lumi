@@ -21,6 +21,7 @@
     "@fontsource/ibm-plex-sans": "6.0.2",
     "@lucide/svelte": "0.577.0",
     "echarts": "6.1.0",
+    "markdown-it": "15.3.0",
     "svelte": "5.64.0"
   },
   "devDependencies": {

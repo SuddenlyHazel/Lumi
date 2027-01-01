@@ -190,9 +190,19 @@ impl Pool {
     }
 
     /// Show the owner what the next publication will open without waking it.
-    pub(crate) async fn preview_forwards(&self, project: MachineId) -> Result<Value> {
+    pub(crate) async fn preview_forwards(
+        &self,
+        project: MachineId,
+        rollback_id: Option<String>,
+    ) -> Result<Value> {
         let config = self
-            .storage(move |site| site.service_config(project))
+            .storage(move |site| match rollback_id {
+                Some(id) => {
+                    let (version, ..) = site.rollback_release(project, &id)?;
+                    site.version_services(project, version)
+                }
+                None => site.service_config(project),
+            })
             .await?;
         Ok(self.forwards().await?.describe(project, &config.exports))
     }

@@ -40,10 +40,12 @@ use tokio::sync::{Mutex, OnceCell, OwnedMutexGuard};
 use tracing::{Instrument, Span, field::Empty, info_span};
 
 mod capacity;
+mod deployments;
 mod ingress;
 mod publishing;
 mod storage;
 mod supervision;
+mod testing;
 mod traffic;
 
 pub(crate) use supervision::ServiceAction;
@@ -630,7 +632,7 @@ impl Pool {
             let request = json!({"bindings":bindings, "create":create});
             let boot: BootReceipt =
                 serde_json::from_slice(&invoke(root, id, op, Some(request)).await?)?;
-            let link = match self.attach(u, id, boot.network.clone()).await {
+            let link = match self.attach(u, boot.network.clone()).await {
                 Ok(link) => link,
                 Err(_) if editing => {
                     // The editor must still be able to repair a conflicting import.
@@ -843,6 +845,11 @@ impl Pool {
             .context(ProjectError::Conflict(
                 "Lumi is already editing this project.",
             ))?;
+        self.open_edit(unit, lock).await
+    }
+
+    async fn open_edit(&self, unit: Arc<Unit>, lock: OwnedMutexGuard<()>) -> Result<Edit> {
+        let id = unit.id;
         let mut live = unit.state.lock().await;
         self.wake(&unit, &mut live, true).await?;
         Ok(Edit {
@@ -1191,7 +1198,31 @@ impl Pool {
         // Prune unreferenced checkpoint chunks under the workspace lock.
         self.storage(|site| vm::reap(&site.root().join("machines")))
             .await?;
+        // A detached candidate can still be executing unaccepted code.
+        // Stop it before any request or automatic wake can reuse its VM.
+        for (id, disposable) in self.storage(Workspace::interrupted_targets).await? {
+            let root = self.root(id).await?;
+            invoke(root, id, Operation::StopRunning, None).await?;
+            if disposable {
+                invoke(root, id, Operation::DiscardRelease, None).await?;
+                self.discard_allocation(id).await;
+            }
+        }
+        self.storage(Workspace::interrupt_deployments).await?;
         let start = self.load_units().await?;
+        if self.0.site.root().join("machines/d").is_dir() {
+            // Disposable guests must never survive the server that created
+            // them, even when there is no VM limit to reconcile.
+            let id = MachineId::ephemeral();
+            let op = if self.0.capacity.is_some() {
+                Operation::Reconcile
+            } else {
+                Operation::ReconcileTests
+            };
+            invoke(self.root(id).await?, id, op, None)
+                .await
+                .context("Could not reconcile surviving VM workers.")?;
+        }
         if let Some(capacity) = &self.0.capacity {
             ensure!(
                 start.len() <= capacity.limit,
@@ -1199,12 +1230,6 @@ impl Pool {
                 start.len(),
                 capacity.limit
             );
-            if self.0.site.root().join("machines/d").is_dir() {
-                let id = MachineId::ephemeral();
-                invoke(self.root(id).await?, id, Operation::Reconcile, None)
-                    .await
-                    .context("Could not reconcile surviving VM workers.")?;
-            }
             for id in &start {
                 self.reserve(&mut *self.unit(*id).await?.state.lock().await)
                     .await?;
@@ -1237,6 +1262,13 @@ impl Pool {
                 let check = last_check.elapsed() >= Duration::from_mins(1);
                 if check {
                     last_check = Instant::now();
+                    if pool
+                        .storage(Workspace::expire_deployment_output)
+                        .await
+                        .is_err()
+                    {
+                        tracing::warn!("Could not expire deployment diagnostics");
+                    }
                 }
                 let units: Vec<_> = pool.0.units.lock().await.values().cloned().collect();
                 for u in units {

@@ -262,7 +262,8 @@ def serve(config):
             check = 0
             while not stopping:
                 if backend and backend.poll() is not None:
-                    raise RuntimeError(f"App server exited ({backend.returncode})")
+                    print(f"App server exited ({backend.returncode})", file=sys.stderr)
+                    return backend.returncode or 1
                 if time.monotonic() >= check:
                     jobs.tick()
                     check = time.monotonic() + 0.25
@@ -289,14 +290,6 @@ def serve(config):
                     backend.wait(timeout=0.5)
                 except subprocess.TimeoutExpired:
                     backend.kill()
-
-
-def publish_ready():
-    try:
-        report = supervision.query(CONTROL / "services.sock")
-        return all(not job["port"] or job["state"] == "listening" for job in report["jobs"])
-    except (OSError, ValueError):
-        return False
 
 
 def identity(pid):
@@ -372,14 +365,14 @@ def control(action):
     while time.monotonic() < deadline:
         if proc.poll() is not None:
             break
-        if (action != "publish" or publish_ready()) and ready():
+        if ready():
             return 0
         time.sleep(0.1)
     if proc.poll() is None:
         stop(proc.pid)
     state_file.unlink(missing_ok=True)
-    if action == "publish":
-        raise RuntimeError(f"Check the web server and declared service ports. See {log}.")
+    if action == "publish" and proc.returncode:
+        return proc.returncode
     raise RuntimeError(f"App did not start on port {PORT}. See {log}.")
 
 
@@ -387,7 +380,7 @@ def main(action):
     if action == "run":
         if os.getpgrp() != os.getpid():
             os.setpgid(0, 0)
-        serve(configuration())
+        return serve(configuration())
     elif action == "services":
         retry = json.loads(sys.argv[2]) if len(sys.argv) == 3 else None
         print(json.dumps(supervision.query(CONTROL / "services.sock", retry), separators=(",", ":")))

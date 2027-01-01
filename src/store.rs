@@ -284,6 +284,9 @@ pub struct Version {
 #[path = "history.rs"]
 mod history;
 
+#[path = "deployments.rs"]
+pub(crate) mod deployments;
+
 #[cfg(any(feature = "microvm", test))]
 #[path = "publications.rs"]
 pub mod publications;

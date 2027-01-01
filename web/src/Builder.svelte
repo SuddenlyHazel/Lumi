@@ -1,4 +1,5 @@
 <script lang="ts">
+  import AgentReply from './AgentReply.svelte'
   import { onMount, tick, type Snippet } from 'svelte'
   import {
     ArrowLeft,
@@ -70,6 +71,8 @@
   let hasVM = $derived(host.agent.ready || host.vm?.status === 'KVM accessible')
   let app = $state<AppState>()
   let text = $state('')
+  const promptLimit = 6000
+  let composer = $state<HTMLTextAreaElement>()
   let pending = $state('')
   let messages = $state<string[]>([])
   let requests = $state<ConnectionRequest[]>([])
@@ -282,6 +285,14 @@
     if (thread) thread.scrollTop = thread.scrollHeight
   }
 
+  async function draftFix(prompt: string) {
+    expanded = true
+    text = text ? text + '\n\n' + prompt : prompt
+    await scroll()
+    composer?.focus()
+    composer?.setSelectionRange(text.length, text.length)
+  }
+
   // Stop disconnects this browser before the guest finishes cleaning up.
   // Reload only after the edit lock is released. A save already in progress
   // can still succeed, in which case the next message needs its new revision.
@@ -364,16 +375,6 @@
     }
   }
 </script>
-
-{#snippet reply(content: string)}
-  <div class="reply">
-    {#each content.split(/(\*\*[^*]+\*\*|`[^`]+`)/g) as chunk}{#if chunk.startsWith('**') && chunk.endsWith('**')}<strong>
-          {chunk.slice(2, -2)}
-        </strong>{:else if chunk.startsWith('`') && chunk.endsWith('`')}<code>
-          {chunk.slice(1, -1)}
-        </code>{:else}{chunk}{/if}{/each}
-  </div>
-{/snippet}
 
 {#snippet connectionCard(item: ConnectionRequest)}
   <div class="connection-card">
@@ -470,17 +471,17 @@
           {/if}
         {/if}
       </div>
-      {#if signedIn && hasVM}
-        <button
-          class="publish"
-          title="Publish app"
-          aria-label="Publish"
-          disabled={running || waiting}
-          onclick={() => publish?.open()}
-        >
-          <Upload size={16} />Publish
-        </button>
-      {/if}
+    {/if}
+    {#if signedIn && hasVM && app}
+      <button
+        class="publish"
+        title="Publish app"
+        aria-label="Publish"
+        disabled={running || waiting}
+        onclick={() => publish?.open()}
+      >
+        <Upload size={16} />Publish
+      </button>
     {/if}
     {@render appearancePicker()}
     <button
@@ -528,6 +529,8 @@
   {#if signedIn && hasVM && app}
     <PublishDialog
       services={() => showServices(project, true)}
+      fix={agent.ready ? draftFix : undefined}
+      remaining={promptLimit - text.length - (text ? 2 : 0)}
       bind:this={publish}
       {project}
       {app}
@@ -644,7 +647,7 @@
         {#each app?.history ?? [] as message}
           {#if message.role === 'user'}<div class="question">{message.content}</div>
           {:else}
-            {@render reply(message.content)}
+            <AgentReply content={message.content} />
             {#each message.connectionRequests ?? [] as item}{@render connectionCard(item)}{/each}
             {#each message.portRequests ?? [] as item}
               <div class="connection-card">
@@ -667,7 +670,7 @@
         {#if app?.history.length && !agent.ready}<small>{agent.reason}</small>{/if}
         {#if pending}
           <div class="question">{pending}</div>
-          {#each messages as message}{@render reply(message)}{/each}
+          {#each messages as message}<AgentReply content={message} />{/each}
         {/if}
         {#each requests as item}{@render connectionCard(item)}{/each}
         {#if progress.length}
@@ -708,7 +711,8 @@
               ? 'Ask for a change…'
               : 'Describe your app…'}
           rows="3"
-          maxlength="6000"
+          maxlength={promptLimit}
+          bind:this={composer}
           bind:value={text}
           disabled={running || !!changing || !agent.ready || !app}
           onkeydown={(e) => {
@@ -992,11 +996,8 @@
     line-height: 1.52;
     overflow-wrap: anywhere;
   }
-  .question,
-  .reply {
-    white-space: pre-wrap;
-  }
   .question {
+    white-space: pre-wrap;
     align-self: end;
     padding: 10px 14px;
     border-radius: 17px 17px 4px;
@@ -1017,11 +1018,6 @@
     border: 1px solid var(--border);
     background: var(--panel);
     padding-inline: 12px;
-  }
-  code {
-    background: var(--subtle);
-    border-radius: 4px;
-    padding: 1px 3px;
   }
   .activity {
     align-self: start;

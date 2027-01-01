@@ -44,15 +44,16 @@ def validate(config):
         raise ValueError("Use at most 128 jobs")
 
 
-def listeners():
-    """Map listening IPv4 ports to socket inodes, without opening connections."""
+def listeners(protocol="tcp"):
+    """Map listening TCP and unconnected UDP sockets without sending probes."""
     ports = {}
-    with open("/proc/net/tcp", encoding="ascii") as table:
+    state = {"tcp": "0A", "udp": "07"}[protocol]
+    with open("/proc/net/" + protocol, encoding="ascii") as table:
         next(table)
         for line in table:
             fields = line.split()
             address, port = fields[1].split(":")
-            if fields[3] == "0A" and address in ("00000000", "0100007F"):
+            if fields[3] == state and address in ("00000000", "0100007F"):
                 ports.setdefault(int(port, 16), set()).add("socket:[" + fields[9] + "]")
     return ports
 
@@ -231,3 +232,47 @@ def query(path, retry=None):
         client.connect(str(path))
         client.sendall(json.dumps(retry).encode())
         return json.loads(client.recv(MAX_PACKET))
+
+
+class FailedJob(RuntimeError):
+    def __init__(self, job):
+        super().__init__(f"{job['name']}: {job['reason'] or 'not ready'}")
+        self.returncode = job["exitCode"]
+
+
+def _pending_job(path, required):
+    try:
+        jobs = {job["name"]: job for job in query(path)["jobs"]}
+    except (OSError, ValueError):
+        return "The service supervisor did not respond"
+    for name in required:
+        job = jobs.get(name)
+        if job and job["state"] == "failed":
+            raise FailedJob(job)
+        if not job or job["state"] != ("listening" if job["port"] else "running"):
+            return f"{name} did not become ready"
+
+
+def _missing_listener(exports):
+    protocols = {spec["protocol"] for spec in exports.values()}
+    sockets = {protocol: listeners(protocol) for protocol in protocols}
+    for name, spec in exports.items():
+        if spec["port"] not in sockets[spec["protocol"]]:
+            return f"{name} is not listening on {spec['protocol']} port {spec['port']}"
+
+
+def wait_services(path, config, *, test=False):
+    """Check supervised TCP jobs on release and all declared listeners in a test."""
+    required = [job["name"] for job in config.get("jobs", [])
+                if isinstance(job, dict) and (test or "tcpExport" in job)]
+    # The host validates the test snapshot's declarations before boot.
+    exports = config.get("exports", {}) if test else {}
+    deadline = time.monotonic() + STARTUP
+    while True:
+        pending = _pending_job(path, required) if required else None
+        pending = pending or _missing_listener(exports)
+        if not pending:
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError(pending)
+        time.sleep(0.1)

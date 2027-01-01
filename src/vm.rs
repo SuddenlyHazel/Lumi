@@ -9,10 +9,10 @@ use smolvm::{
 };
 use std::{
     env, fs,
-    io::{self, Read, Write},
+    io::{self, BufReader, Read, Write},
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
-    process::{Command, ExitCode, Stdio},
+    process::{ChildStdout, Command, ExitCode, Stdio},
     time::Duration,
 };
 
@@ -220,6 +220,41 @@ fn resume_compatible(read: impl Fn(&str) -> Option<Vec<u8>>) -> bool {
             .all(|&(file, expected)| read(file).as_deref() == Some(expected))
 }
 
+const DEPLOYMENT_TEST: &str = "lumi.deployment-test";
+
+/// A fresh guest starts with only loopback. Drafts and publications opt in
+/// to the network device and host forwarding separately.
+fn machine_spec(name: &str) -> MachineSpec {
+    let mut spec = MachineSpec {
+        name: name.into(),
+        persistent: true,
+        detached: true,
+        ..Default::default()
+    };
+    spec.resources.memory_mib = 2048;
+    spec.resources.cpus = 2;
+    spec.resources.no_workspace = true;
+    spec.resources.network = false;
+    spec
+}
+
+fn boot_test(rt: &EmbeddedRuntime, name: &str) -> Result<()> {
+    // Never reconnect an existing disk. Keep the label until SmolVM has
+    // stopped and deleted the guest, including after a host interruption.
+    let mut spec = machine_spec(name);
+    spec.labels.insert(DEPLOYMENT_TEST.into(), "true".into());
+    rt.create_machine(spec)?;
+    rt.connect_or_start_machine(name)?;
+    install(rt, name)?;
+    // Normally the network bridge populates this file when it starts.
+    exec(
+        rt,
+        name,
+        guest(&["cp", "/opt/lumi/hosts-base", "/run/lumi/hosts"]),
+    )?;
+    Ok(())
+}
+
 fn boot(
     rt: &EmbeddedRuntime,
     name: &str,
@@ -234,21 +269,14 @@ fn boot(
     }
     if let Some(r) = &record {
         ensure!(
-            r.labels.contains_key("lumi.published") == published,
+            !r.labels.contains_key(DEPLOYMENT_TEST)
+                && r.labels.contains_key("lumi.published") == published,
             "Wrong machine role"
         );
     }
     if record.is_none() {
-        let mut spec = MachineSpec {
-            name: name.into(),
-            persistent: true,
-            detached: true,
-            forkable: true,
-            ..Default::default()
-        };
-        spec.resources.memory_mib = 2048;
-        spec.resources.cpus = 2;
-        spec.resources.no_workspace = true;
+        let mut spec = machine_spec(name);
+        spec.forkable = true;
         spec.resources.network = true;
         spec.resources.network_backend = Some(smolvm::network::NetworkBackend::VirtioNet);
         spec.resources.block_private = Some(vec![]);
@@ -351,12 +379,15 @@ pub fn operation(id: MachineId, action: Operation) -> Result<ExitCode> {
                 request.create,
             );
         }
-        Operation::DiscardRelease => {
+        Operation::BootTest => boot_test(&rt, name)?,
+        Operation::DiscardTest | Operation::DiscardRelease => {
             if let Some(record) = rt.machine_record(name)? {
-                ensure!(
-                    record.labels.contains_key("lumi.published"),
-                    "Wrong machine role"
-                );
+                let role = if action == Operation::DiscardTest {
+                    DEPLOYMENT_TEST
+                } else {
+                    "lumi.published"
+                };
+                ensure!(record.labels.contains_key(role), "Wrong machine role");
                 rt.delete_machine(name)?;
             }
         }
@@ -367,9 +398,14 @@ pub fn operation(id: MachineId, action: Operation) -> Result<ExitCode> {
         // The host holds the exclusive workspace lock. Stop detached guests
         // from a crashed process before accounting for new boots. Sleeping
         // guests retain their checkpoint and need no reservation.
-        Operation::Reconcile => {
+        Operation::Reconcile | Operation::ReconcileTests => {
             for record in rt.list_machines()? {
-                if record.name.starts_with("lumi-") && rt.is_running(&record.name) {
+                if !record.name.starts_with("lumi-") {
+                    continue;
+                }
+                if record.labels.contains_key(DEPLOYMENT_TEST) {
+                    rt.delete_machine(&record.name)?;
+                } else if action == Operation::Reconcile && rt.is_running(&record.name) {
                     rt.connect_machine(&record.name)?;
                     stop_connected(&rt, &record.name)?;
                 }
@@ -481,6 +517,7 @@ pub fn operation(id: MachineId, action: Operation) -> Result<ExitCode> {
 // worker failing to reach the VM, without passing guest stderr to the host.
 const GUEST_REJECTED: u8 = 65;
 const MISSING_SOURCE: u8 = 66;
+const GUEST_TIMEOUT: u8 = 124;
 
 fn relay(
     rt: &EmbeddedRuntime,
@@ -520,6 +557,7 @@ fn relay(
             ExecEvent::Error(e) => bail!("guest transport failed: {e}"),
             ExecEvent::Exit(0) => return Ok(ExitCode::SUCCESS),
             ExecEvent::Exit(66) => return Ok(ExitCode::from(MISSING_SOURCE)),
+            ExecEvent::Exit(124) => return Ok(ExitCode::from(GUEST_TIMEOUT)),
             ExecEvent::Exit(code) => {
                 eprintln!("Guest command exited with {code}");
                 return Ok(ExitCode::from(GUEST_REJECTED));
@@ -540,7 +578,38 @@ pub fn call(
     run(worker(root, id, action), action, input)
 }
 
-fn run(mut command: Command, action: Operation, input: Option<Value>) -> Result<Vec<u8>> {
+/// Persist each deployment event as the guest emits it, even if installation
+/// fails and the machine must be discarded without returning a receipt.
+pub fn call_progress(
+    root: &Path,
+    id: MachineId,
+    action: Operation,
+    input: Value,
+    on_event: impl FnMut(Value) -> Result<()>,
+) -> Result<Vec<u8>> {
+    ensure!(
+        matches!(action, Operation::Export | Operation::Release) && input["deployment"] == true,
+        "Expected a deployment request"
+    );
+    run_with(worker(root, id, action), action, Some(input), |out| {
+        protocol::read_progress(BufReader::new(out), on_event)
+    })
+}
+
+fn run(command: Command, action: Operation, input: Option<Value>) -> Result<Vec<u8>> {
+    run_with(command, action, input, |out| {
+        let mut bytes = Vec::new();
+        out.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })
+}
+
+fn run_with(
+    mut command: Command,
+    action: Operation,
+    input: Option<Value>,
+    read: impl FnOnce(&mut ChildStdout) -> Result<Vec<u8>>,
+) -> Result<Vec<u8>> {
     let mut child = command
         .stdin(if input.is_some() {
             Stdio::piped()
@@ -549,21 +618,28 @@ fn run(mut command: Command, action: Operation, input: Option<Value>) -> Result<
         })
         .stdout(Stdio::piped())
         .spawn()?;
-    if let Some(data) = input {
-        let mut stream = child.stdin.take().context("VM input unavailable")?;
-        if let Err(err) = serde_json::to_writer(&mut stream, &data) {
-            drop(stream);
-            let _ = child.wait();
-            return Err(err.into());
-        }
+    // A large Git bundle can fill a pipe. Drain stdout concurrently and
+    // continue draining on a storage failure so the worker can finish.
+    let writer = child.stdin.take().zip(input).map(|(stream, data)| {
+        std::thread::Builder::new().spawn(move || serde_json::to_writer(stream, &data))
+    });
+    let mut output = child.stdout.take().context("VM output unavailable")?;
+    let result = read(&mut output);
+    if result.is_err() {
+        let _ = io::copy(&mut output, &mut io::sink());
     }
-    let result = child.wait_with_output()?;
-    if !result.status.success() {
-        let code = result.status.code();
+    drop(output);
+    let status = child.wait()?;
+    let written = writer.transpose()?.map(|task| task.join());
+    if !status.success() {
+        let code = status.code();
         tracing::Span::current().record("exit_code", code.unwrap_or(-1));
         return Err(worker_error(action, code).into());
     }
-    Ok(result.stdout)
+    if let Some(written) = written {
+        written.map_err(|_| anyhow::anyhow!("VM input failed"))??;
+    }
+    result
 }
 
 fn worker_error(action: Operation, code: Option<i32>) -> ProjectError {
@@ -575,6 +651,16 @@ fn worker_error(action: Operation, code: Option<i32>) -> ProjectError {
     if code == Some(i32::from(MISSING_SOURCE)) {
         return ProjectError::Unavailable(
             "The saved code is missing. Recover the VM disk from a backup.",
+        );
+    }
+    if code == Some(i32::from(GUEST_TIMEOUT))
+        && matches!(
+            action,
+            Operation::Export | Operation::Release | Operation::Restore
+        )
+    {
+        return ProjectError::Conflict(
+            "The operation timed out. Check the app's setup and start commands.",
         );
     }
     match (action, code == Some(i32::from(GUEST_REJECTED))) {
@@ -644,6 +730,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fresh_guest_has_no_external_network_or_host_directories() {
+        let spec = machine_spec("lumi-test");
+        assert!(spec.resources.no_workspace);
+        assert!(spec.mounts.is_empty());
+        assert!(!spec.resources.network);
+        assert!(spec.ports.is_empty());
+        assert!(spec.credentials.is_none());
+        assert!(!spec.to_record().unwrap().network);
+    }
+
+    #[test]
+    fn drain_worker_after_an_event_callback_fails() -> Result<()> {
+        let mut worker = Command::new("sh");
+        worker.args([
+            "-ec",
+            r#"
+            echo '{"stage":"install","status":"running"}'
+            head -c 300000 /dev/zero
+            cat >/dev/null
+        "#,
+        ]);
+        let result = run_with(
+            worker,
+            Operation::Release,
+            Some(json!({"bundle": "A".repeat(300_000)})),
+            |out| protocol::read_progress(BufReader::new(out), |_| bail!("Storage unavailable")),
+        );
+        assert_eq!(result.unwrap_err().to_string(), "Storage unavailable");
+        Ok(())
+    }
+
+    #[test]
+    fn failed_deployment_returns_progress_before_worker_error() {
+        let mut worker = Command::new("sh");
+        worker.args([
+            "-c",
+            r#"echo '{"stage":"start","status":"failed"}'; exit 65"#,
+        ]);
+        let mut received = None;
+        let result = run_with(worker, Operation::Release, None, |out| {
+            protocol::read_progress(BufReader::new(out), |event| {
+                received = Some(event);
+                Ok(())
+            })
+        });
+        assert_eq!(received.unwrap()["status"], "failed");
+        assert!(matches!(
+            result.unwrap_err().downcast_ref::<ProjectError>(),
+            Some(ProjectError::Conflict(_))
+        ));
+    }
+
+    #[test]
     fn warm_resume_requires_matching_launch_settings_modules_and_package_lock() {
         let guest = Path::new(env!("CARGO_MANIFEST_DIR")).join("guest");
         let current = |file: &str| match file {
@@ -689,7 +828,9 @@ mod tests {
     #[test]
     fn only_guest_rejections_of_version_changes_are_conflicts() {
         let rejected = Some(i32::from(GUEST_REJECTED));
-        for op in [Operation::Release, Operation::Restore] {
+        for op in [Operation::Export, Operation::Release, Operation::Restore] {
+            let timeout = worker_error(op, Some(i32::from(GUEST_TIMEOUT)));
+            assert!(timeout.to_string().contains("timed out"));
             assert!(matches!(
                 worker_error(op, rejected),
                 ProjectError::Conflict(_)

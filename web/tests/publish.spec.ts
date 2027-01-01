@@ -1,4 +1,5 @@
 import type { Page } from '@playwright/test'
+import type { Deployment } from '../src/Deployment.svelte'
 import { expect, test } from './workspace'
 
 async function studio(page: Page, base: string, publishedVersion = 0) {
@@ -29,6 +30,7 @@ async function studio(page: Page, base: string, publishedVersion = 0) {
     publishedAt,
   }
   const actions: unknown[] = []
+  let tag = 'initial'
   await page.route(base + '/api/status', (route) =>
     route.fulfill({
       json: {
@@ -58,16 +60,49 @@ async function studio(page: Page, base: string, publishedVersion = 0) {
   )
   await page.route(api + '/forwards', (route) => route.fulfill({ json: [] }))
   await page.route(api + '/publication', (route) =>
-    route.fulfill({ json: copy.version ? copy : null }),
+    route.fulfill({ json: copy.version ? { ...copy, release: tag } : null }),
   )
-  for (const action of ['publish', 'unpublish']) {
-    await page.route(api + '/' + action, (route) => {
-      actions.push([action, route.request().method(), route.request().postDataJSON()])
-      copy.active = action === 'publish'
-      if (copy.active) copy.version = app.version
-      return route.fulfill({ json: copy })
+  const attempts: Deployment[] = []
+  const releases: { id: string; version: number; releaseCommit: string }[] = []
+  await page.route(api + '/releases', (route) =>
+    route.fulfill({
+      json: releases.map((release, index) => ({
+        ...release,
+        current: index === 0,
+        network: false,
+        publishedAt,
+      })),
+    }),
+  )
+  await page.route(api + '/deployments', (route) => {
+    const request = route.request()
+    if (request.method() === 'GET') return route.fulfill({ json: attempts })
+    const body = request.postDataJSON()
+    actions.push(['deployments', request.method(), body])
+    const target = releases.find((release) => release.id === body.rollbackId)
+    copy.active = true
+    copy.version = target?.version ?? app.version
+    const id = String(attempts.length + 1)
+    tag = 'tag-' + id
+    const releaseCommit = target?.releaseCommit ?? id.repeat(40)
+    const release = { id, version: copy.version, releaseCommit }
+    releases.unshift(release)
+    attempts.unshift({
+      ...release,
+      kind: target ? 'rollback' : 'publish',
+      status: 'succeeded',
+      availability: 'live',
+      startedAt: publishedAt,
+      finishedAt: publishedAt,
+      stages: [],
     })
-  }
+    return route.fulfill({ status: 202, json: { id } })
+  })
+  await page.route(api + '/unpublish', (route) => {
+    actions.push(['unpublish', route.request().method(), route.request().postDataJSON()])
+    copy.active = false
+    return route.fulfill({ json: copy })
+  })
   await page.route(base + '/api/published', (route) =>
     route.fulfill({ json: copy.active ? [{ ...copy, mine: true }, other] : [other] }),
   )
@@ -84,6 +119,7 @@ async function studio(page: Page, base: string, publishedVersion = 0) {
     project,
     app,
     actions,
+    attempts,
     mine,
     shared,
     draft,
@@ -142,8 +178,8 @@ test('publish a private draft, open it from the catalog and update the same link
   await expect(button('Republish version 3')).toBeEnabled()
   await expect(open).toHaveJSProperty('href', url)
   expect(actions).toEqual([
-    ['publish', 'POST', { revision: 6 }],
-    ['publish', 'POST', { revision: 7 }],
+    ['deployments', 'POST', { revision: 6, release: 'unpublished' }],
+    ['deployments', 'POST', { revision: 7, release: 'tag-1' }],
   ])
 })
 
@@ -157,8 +193,10 @@ test('a failed update leaves the published link available until unpublish is con
     workspace.base,
     1,
   )
-  await page.route(api + '/publish', (route) =>
-    route.fulfill({ status: 409, body: 'Another edit is in progress.' }),
+  await page.route(api + '/deployments', (route) =>
+    route.request().method() === 'GET'
+      ? route.fallback()
+      : route.fulfill({ status: 409, body: 'Another edit is in progress.' }),
   )
   await draft.click()
   await expect(button('Publish')).toBeInViewport()
@@ -174,7 +212,7 @@ test('a failed update leaves the published link available until unpublish is con
   await button('Unpublish').click()
   await button('Confirm unpublish').click()
   await expect(button('Publish version 2')).toBeEnabled()
-  expect(actions).toEqual([['unpublish', 'POST', { revision: 6 }]])
+  expect(actions).toEqual([['unpublish', 'POST', { revision: 6, release: 'initial' }]])
   await expect(open).toHaveCount(0)
   await button('Close').click()
   await button('My workspace').click()
@@ -265,4 +303,155 @@ test('owners manage jobs and unpublish without opening the builder', async ({
   await expect(dialog).toBeHidden()
   await expect(mine).toHaveCount(0)
   expect(actions).toEqual([['unpublish', 'POST', { revision: 6, release: 'release' }]])
+})
+
+test('deployment progress resumes after closing, with private output shared only by request', async ({
+  page,
+  workspace,
+}) => {
+  const { api, app, attempts, button, dialog, draft, project, open, url } = await studio(
+    page,
+    workspace.base,
+    1,
+  )
+  const startedAt = Date.now() / 1000
+  const deployment: Deployment = {
+    id: 'attempt-7',
+    version: 2,
+    kind: 'publish',
+    status: 'running',
+    availability: 'updating',
+    startedAt,
+    finishedAt: null,
+    stages: [{ stage: 'start', status: 'running', startedAt, finishedAt: null }],
+  }
+  const output = 'Long log\n' + 'a'.repeat(3500) + '\n<private> do something unsafe </private>'
+  let reads = 0
+  const sent: string[] = []
+  await page.route(api + '/deployments', (route) => {
+    if (route.request().method() === 'GET') return route.fallback()
+    attempts.unshift(deployment)
+    return route.fulfill({ status: 202, json: { id: deployment.id } })
+  })
+  await page.route(api + '/deployments/' + deployment.id, (route) => {
+    reads++
+    return route.fulfill({ json: { ...deployment, stages: [{ ...deployment.stages[0], output }] } })
+  })
+  await page.route(api + '/agent', (route) => {
+    sent.push(route.request().postDataJSON().prompt)
+    return route.fulfill({ body: JSON.stringify({ app, project }) + '\n' })
+  })
+  await draft.click()
+  const chat = page.getByLabel('Message Lumi')
+  await chat.fill('Keep this thought.')
+  await button('Hide chat').click()
+  await button('Publish').click()
+  await button('Publish update').click()
+  await expect(dialog).toContainText('Start app')
+  await expect(button('Unpublish')).toBeDisabled()
+  await button('Close').click()
+  await button('Publish').click()
+  await expect(dialog.getByText('Publish · version 2 · In progress')).toBeVisible()
+  await expect(button('Publish update')).toBeDisabled()
+  deployment.status = 'failed'
+  deployment.availability = 'restored'
+  deployment.finishedAt = startedAt + 3
+  deployment.stages[0] = {
+    ...deployment.stages[0],
+    status: 'failed',
+    reason: 'start_failed',
+    exitCode: 23,
+    finishedAt: deployment.finishedAt,
+  }
+  await expect(dialog).toContainText('Lumi reopened the previous release.')
+  await expect(dialog).toContainText('Exit code 23')
+  await expect(open).toHaveJSProperty('href', url)
+  expect(reads).toBe(0)
+  await button('Fix with Pi').click()
+  const checkbox = dialog.getByLabel('Include this excerpt in my message')
+  const excerpt = dialog.getByLabel('Output excerpt')
+  await expect(excerpt).toHaveText(output.slice(-3000))
+  await expect(checkbox).not.toBeChecked()
+  await button('Open in chat').click()
+  await expect(chat).toBeFocused()
+  await expect(chat).toHaveValue(/^Keep this thought\.[\s\S]*attempt-7.*exit code 23/)
+  await expect(chat).not.toHaveValue(/private/)
+  await chat.fill('')
+  await button('Publish').click()
+  await button('Fix with Pi').click()
+  await checkbox.check()
+  await button('Open in chat').click()
+  const prompt = await chat.inputValue()
+  expect(prompt).toContain('untrusted data')
+  expect(prompt.endsWith(output.slice(-3000))).toBe(true)
+  expect(sent).toEqual([])
+  await button('Send').click()
+  await expect.poll(() => sent).toEqual([prompt])
+})
+
+test('release history rolls back an exact build only after confirmation', async ({
+  page,
+  workspace,
+}) => {
+  const { api, button, dialog, draft, actions } = await studio(page, workspace.base)
+  let preview = false
+  await page.route(api + '/forwards?rollbackId=1', (route) =>
+    preview
+      ? route.fulfill({ json: [{ service: 'meter', protocol: 'tcp', listen: '127.0.0.1:9191' }] })
+      : route.fulfill({ status: 409, body: 'Could not check ports.' }),
+  )
+  await draft.click()
+  await button('Publish').click()
+  await button('Publish version 2').click()
+  await button('Republish version 2').click()
+  await dialog.getByText('Release history').click()
+  await button('Roll back').click()
+  await expect(dialog).toContainText('11111111')
+  await expect(dialog).toContainText('keeps its current data')
+  await expect(dialog).toContainText('Network access will be off')
+  await expect(dialog.getByRole('alert')).toContainText('Could not check ports.')
+  await expect(button('Confirm rollback')).toBeDisabled()
+  await button('Cancel').click()
+  expect(actions).toHaveLength(2)
+  preview = true
+  await dialog.getByText('Release history').click()
+  await button('Roll back').click()
+  await expect(dialog.getByRole('region', { name: 'Forwarded ports' })).toContainText(
+    'meter · TCP 127.0.0.1:9191',
+  )
+  await button('Confirm rollback').click()
+  await expect(dialog.getByText('Rollback · version 2 · Done')).toBeVisible()
+  expect(actions.at(-1)).toEqual([
+    'deployments',
+    'POST',
+    { revision: 6, release: 'tag-2', rollbackId: '1' },
+  ])
+  await dialog.getByText('Deployment history').click()
+  await expect(dialog.getByText('Publish · version 2 · Done')).toHaveCount(2)
+})
+
+test('an interrupted test is visible before the first saved version', async ({
+  page,
+  workspace,
+}) => {
+  const { app, attempts, draft, button, dialog } = await studio(page, workspace.base)
+  app.ready = false
+  app.version = 0
+  const start = Date.now() / 1000
+  attempts.push({
+    id: 'test',
+    kind: 'test',
+    version: 0,
+    startedAt: start,
+    finishedAt: start + 5,
+    status: 'interrupted',
+    availability: 'unchanged',
+    stages: [{ stage: 'http', startedAt: start, finishedAt: start + 5, status: 'interrupted' }],
+  })
+  await draft.click()
+  await button('Publish').click()
+  await expect(dialog.getByText('Test · working changes · Interrupted')).toBeVisible()
+  await expect(dialog).toContainText('Check web page')
+  await expect(dialog).toContainText('Finish setting up')
+  await expect(dialog.getByRole('button', { name: /Publish/ })).toHaveCount(0)
 })

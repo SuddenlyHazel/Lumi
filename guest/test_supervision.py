@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 import supervision as jobs
 
@@ -155,3 +156,22 @@ serve.serve({"jobs": [
         supervisor.close()
         self.assertIsNotNone(sibling.proc.poll())
         self.assertNotIn(port, jobs.listeners())
+
+    def test_disposable_checks_require_tcp_and_udp_without_sending_traffic(self):
+        with socket.socket() as tcp, socket.socket(type=socket.SOCK_DGRAM) as udp:
+            tcp.bind(("127.0.0.1", 0))
+            udp.bind(("0.0.0.0", 0))
+            tcp.listen()
+            tcp.setblocking(False)
+            udp.setblocking(False)
+            spec = {"exports": {"mqtt": {"protocol": "tcp", "port": tcp.getsockname()[1]},
+                                "events": {"protocol": "udp", "port": udp.getsockname()[1]}}}
+            jobs.wait_services(None, spec, test=True)
+            with self.assertRaises(BlockingIOError):
+                tcp.accept()
+            with self.assertRaises(BlockingIOError):
+                udp.recvfrom(1)
+            udp.close()
+            with patch.object(jobs, "STARTUP", 0), self.assertRaisesRegex(RuntimeError, "udp port"):
+                jobs.wait_services(None, spec, test=True)
+            jobs.wait_services(None, spec)

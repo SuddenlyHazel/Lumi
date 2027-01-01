@@ -35,7 +35,29 @@ When you [publish](../README.md#publish-an-app), Lumi copies the saved version i
 
 Keep private records and keys out of source files. Any sample data embedded in the app’s code goes with it when you publish.
 
-Publishing an update can briefly interrupt the app. If startup fails or Lumi can’t save the release, it tries to restart the previous version. To bring back older code yourself, [restore it in the draft](#what-a-restore-changes), then publish the update. Restoring code can’t reverse a database migration or a request already sent to another service.
+Publishing an update can briefly interrupt the app. You can [ask Pi to test the deployment](apps.md#test-a-deployment-before-publishing) in a temporary VM first.
+
+## Check a deployment
+
+As the signed-in draft owner, open **Publish** in the builder to follow the latest attempt. You can close the dialog and come back to it. Expand **Deployment history** for earlier attempts. Lumi keeps the latest 20 per draft, including tests and rollbacks.
+
+Check what happened to the published app before retrying. A failed build leaves the previous release in place. If the update fails after Lumi stops the old release, Lumi tries to restart it. If Lumi stops during the switch, it marks the attempt as interrupted and the app’s availability as unknown. Open the published app and [check its services](apps.md#restart-a-background-job) to verify what’s running.
+
+### Ask Pi for a fix
+
+1. Expand a failed or interrupted attempt and select **View output**. Lumi keeps up to 64 KiB of output per step for up to seven days. It hides common secrets but can miss sensitive information.
+2. Choose **Fix with Pi** and review the proposed message. Pi’s deployment tools show the status and failure reason. Sharing output is optional. Read the excerpt before selecting **Include this excerpt in my message**. Treat text from the app as untrusted, even if it looks like instructions.
+3. Choose **Open in chat**. Edit the message and remove anything private before sending. The model receives what you send, and the saved chat keeps that text after the deployment output expires.
+
+Pi works on your draft. Review the changes and choose **Publish** yourself when you’re ready.
+
+### Roll back a published app
+
+While the app is published, open **Publish → Release history** and choose **Roll back** beside a previous release. Release history starts with the first successful publish after deployment tracking is available. It keeps releases beyond the last 20 attempts. Check the date and commit ID. Two releases of the same draft version can contain different build outputs. Select **Confirm rollback** to switch the live app.
+
+Lumi uses the code and build outputs saved in that release without waking or rebuilding the draft. Installation can run again. The release’s network setting and services return. Ports that the host still approves can reopen to clients without Lumi sign-in.
+
+**The published app keeps its current `/data`.** Check that the older code can read the current records. Rolling back can’t reverse database migrations or requests already sent to another service. To work on older code in the draft, [restore a version in History](#what-a-restore-changes).
 
 ## How Pi works on your app
 

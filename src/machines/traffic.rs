@@ -5,17 +5,11 @@ use crate::network::{Incoming, Link, Route};
 use tokio::time::timeout;
 
 impl Pool {
-    /// A release stages the declarations of its source draft while it holds
-    /// the publication lock. Later boots load the accepted release directly.
-    pub(super) async fn attach(
-        &self,
-        unit: &Unit,
-        source: MachineId,
-        route: Route,
-    ) -> Result<Link> {
-        let config = self
-            .storage(move |site| site.service_config(source))
-            .await?;
+    /// An ordinary boot uses the accepted declarations for this machine.
+    /// New installations stage their selected version in the publication code.
+    pub(super) async fn attach(&self, unit: &Unit, route: Route) -> Result<Link> {
+        let id = unit.id;
+        let config = self.storage(move |site| site.service_config(id)).await?;
         Link::configure(&unit.node, &self.0.site, unit.id, route, config).await
     }
 

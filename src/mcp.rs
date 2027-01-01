@@ -4,7 +4,7 @@ use rmcp::{
     ServerHandler, ServiceExt,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{ServerCapabilities, ServerConfig},
-    tool, tool_handler, tool_router,
+    schemars, tool, tool_handler, tool_router,
 };
 use std::sync::{Arc, Mutex};
 use tracing::Instrument;
@@ -34,6 +34,13 @@ struct Tools {
     project: MachineId,
     staged: Option<Staged>,
     tool_router: ToolRouter<Self>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct Deployment {
+    /// Deployment ID from list_deployments.
+    id: String,
 }
 
 impl Tools {
@@ -66,6 +73,39 @@ impl Tools {
                 .map_err(|_| "Cannot read the workspace")?
                 .ok_or("Project unavailable")?;
             serde_json::to_string(&project).map_err(|_| "Cannot serialize project")
+        })
+        .await
+    }
+
+    #[tool(
+        description = "List this project's recent deployments and tests, newest first, without any log output.",
+        annotations(read_only_hint = true)
+    )]
+    async fn list_deployments(&self) -> Result<String, String> {
+        self.with_project(|workspace, project| {
+            workspace
+                .deployments(project)
+                .map(|records| Value::Array(records).to_string())
+                .map_err(|_| "Could not read deployments for this project.")
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Read one deployment's stages, timings, exit codes and recovery outcome. Published app output is private.",
+        annotations(read_only_hint = true)
+    )]
+    async fn get_deployment(
+        &self,
+        Parameters(request): Parameters<Deployment>,
+    ) -> Result<String, String> {
+        self.with_project(move |workspace, project| {
+            // Only the studio owner can review and share diagnostic output in chat.
+            workspace
+                .deployment(project, &request.id, false)
+                .map_err(|_| "Could not read this deployment.")?
+                .map(|record| record.to_string())
+                .ok_or("Deployment unavailable.")
         })
         .await
     }
@@ -235,6 +275,88 @@ mod tests {
     use super::*;
     use crate::store::{App, Brief, Starter, TurnEvidence};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    #[tokio::test]
+    async fn deployment_tools_return_only_this_drafts_metadata() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let workspace = Workspace::open(directory.path())?;
+        let create = |owner: &str| -> Result<_> {
+            let project = workspace.create_for(
+                Brief {
+                    title: "Weather".into(),
+                    description: String::new(),
+                    starter: Starter::Blank,
+                },
+                owner,
+            )?;
+            let project = workspace
+                .finish_turn(
+                    project,
+                    &App {
+                        ready: true,
+                        commit: Some("a".repeat(40)),
+                        ..Default::default()
+                    },
+                )?
+                .unwrap();
+            let id = workspace.start_deployment(
+                project.id,
+                project.revision,
+                1,
+                &"a".repeat(40),
+                "publish",
+            )?;
+            workspace.record_stage(project.id, &id, "start", "running", None, None, None)?;
+            workspace.record_stage(
+                project.id,
+                &id,
+                "start",
+                "failed",
+                None,
+                Some(7),
+                Some("private app output"),
+            )?;
+            workspace.finish_deployment(project.id, &id, "failed", "unpublished", None)?;
+            Ok((project.id, id))
+        };
+        let (project, id) = create("alice")?;
+        let (other, hidden) = create("bob")?;
+        let tools = Tools {
+            workspace,
+            project,
+            staged: None,
+            tool_router: Tools::tool_router(),
+        };
+        let owner = tools.workspace.deployment(project, &id, true)?.unwrap();
+        assert_eq!(owner["stages"][0]["output"], "private app output");
+        let listing = tools.list_deployments().await.unwrap();
+        assert!(!listing.contains("private app output"));
+        assert!(!listing.contains(&hidden));
+        let records: Vec<Value> = serde_json::from_str(&listing)?;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["id"], id);
+        let detail = tools
+            .get_deployment(Parameters(Deployment { id: id.clone() }))
+            .await
+            .unwrap();
+        let record: Value = serde_json::from_str(&detail)?;
+        assert_eq!(record["stages"][0]["exitCode"], 7);
+        assert!(record["stages"][0].get("output").is_none());
+        assert!(!detail.contains("private app output"));
+        assert!(
+            tools
+                .get_deployment(Parameters(Deployment { id: hidden }))
+                .await
+                .is_err()
+        );
+        for forged in [
+            json!({"id":id,"project":other}),
+            json!({"id":id,"includeOutput":true}),
+        ] {
+            assert!(serde_json::from_value::<Deployment>(forged).is_err());
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn discovery_uses_the_project_bound_to_the_channel() -> Result<()> {
