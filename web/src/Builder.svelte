@@ -1,4 +1,5 @@
 <script lang="ts">
+  import AgentReply from './AgentReply.svelte'
   import { onMount, tick, type Snippet } from 'svelte'
   import {
     ArrowLeft,
@@ -375,16 +376,6 @@
   }
 </script>
 
-{#snippet reply(content: string)}
-  <div class="reply">
-    {#each content.split(/(\*\*[^*]+\*\*|`[^`]+`)/g) as chunk}{#if chunk.startsWith('**') && chunk.endsWith('**')}<strong>
-          {chunk.slice(2, -2)}
-        </strong>{:else if chunk.startsWith('`') && chunk.endsWith('`')}<code>
-          {chunk.slice(1, -1)}
-        </code>{:else}{chunk}{/if}{/each}
-  </div>
-{/snippet}
-
 {#snippet connectionCard(item: ConnectionRequest)}
   <div class="connection-card">
     <strong>{item.host}</strong>
@@ -656,7 +647,7 @@
         {#each app?.history ?? [] as message}
           {#if message.role === 'user'}<div class="question">{message.content}</div>
           {:else}
-            {@render reply(message.content)}
+            <AgentReply content={message.content} />
             {#each message.connectionRequests ?? [] as item}{@render connectionCard(item)}{/each}
             {#each message.portRequests ?? [] as item}
               <div class="connection-card">
@@ -679,7 +670,7 @@
         {#if app?.history.length && !agent.ready}<small>{agent.reason}</small>{/if}
         {#if pending}
           <div class="question">{pending}</div>
-          {#each messages as message}{@render reply(message)}{/each}
+          {#each messages as message}<AgentReply content={message} />{/each}
         {/if}
         {#each requests as item}{@render connectionCard(item)}{/each}
         {#if progress.length}
@@ -1005,11 +996,8 @@
     line-height: 1.52;
     overflow-wrap: anywhere;
   }
-  .question,
-  .reply {
-    white-space: pre-wrap;
-  }
   .question {
+    white-space: pre-wrap;
     align-self: end;
     padding: 10px 14px;
     border-radius: 17px 17px 4px;
@@ -1030,11 +1018,6 @@
     border: 1px solid var(--border);
     background: var(--panel);
     padding-inline: 12px;
-  }
-  code {
-    background: var(--subtle);
-    border-radius: 4px;
-    padding: 1px 3px;
   }
   .activity {
     align-self: start;

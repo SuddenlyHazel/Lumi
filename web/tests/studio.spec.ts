@@ -143,6 +143,7 @@ async function beginLiveEdit(page: Page, request: APIRequestContext, base: strin
         start(controller) {
           const write = (line: string) => controller.enqueue(new TextEncoder().encode(line + '\n'))
           write('{"refresh":true}')
+          write(JSON.stringify({ message: 'Checking **Celsius** units' }))
           init?.signal?.addEventListener('abort', () => controller.error(init.signal?.reason))
           window.addEventListener(
             'finish-edit',
@@ -165,6 +166,47 @@ async function beginLiveEdit(page: Page, request: APIRequestContext, base: strin
     await expect(button(label)).toBeDisabled()
   return { app, project, api, url, preview, button, loads: () => loads }
 }
+
+test('chat renders Markdown during a turn and in saved replies without loading untrusted HTML', async ({
+  workspace,
+  page,
+  request,
+}) => {
+  const { project, app } = await beginLiveEdit(page, request, workspace.base)
+  const chat = page.getByRole('log')
+  await expect(chat.locator('strong')).toHaveText('Celsius')
+  const content = [
+    '## Changes',
+    '- Added *weather* and `units`',
+    '- [Guide](https://example.org/guide)',
+    '',
+    '| Unit | Value |',
+    '| --- | --- |',
+    '| C | 20 |',
+    '',
+    '```js',
+    'const tag = "<b>"',
+    '```',
+    '<img src="/unwanted"> ![chart](https://example.org/chart.png)',
+    '[unsafe](javascript:alert(1))',
+  ].join('\n')
+  app.history.push({ role: 'user', content: '**literal**' }, { role: 'assistant', content })
+  await page.evaluate(
+    (detail) => {
+      window.dispatchEvent(new CustomEvent('finish-edit', { detail }))
+    },
+    JSON.stringify({ project: { ...project, revision: project.revision + 1 }, app }),
+  )
+  await expect(chat.getByRole('heading')).toHaveText('Changes')
+  await expect(chat.getByText('**literal**')).toBeVisible()
+  await expect(chat.locator('li em')).toHaveText('weather')
+  await expect(chat.locator('li code')).toHaveText('units')
+  await expect(chat.locator('td')).toHaveText(['C', '20'])
+  await expect(chat.locator('pre code')).toHaveText('const tag = "<b>"')
+  await expect(chat.locator('img, b')).toHaveCount(0)
+  await expect(chat.getByRole('link')).toHaveText('Guide')
+  await expect(chat.getByRole('link')).toHaveAttribute('rel', 'noopener noreferrer')
+})
 
 test('an edit refreshes the current app before the reply finishes and exposes a startup warning', async ({
   workspace,
