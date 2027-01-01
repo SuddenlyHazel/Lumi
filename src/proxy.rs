@@ -109,7 +109,11 @@ where
                         if let Some(site) = &hosted
                             && !host.as_ref().is_some_and(|h| site.accepts(&req, h.as_str()))
                         {
-                            return StatusCode::FORBIDDEN.into_response();
+                            // Neither route's request span runs on this early return.
+                            return crate::telemetry::request(req.method().clone(), "proxy", async {
+                                StatusCode::FORBIDDEN.into_response()
+                            })
+                            .await;
                         }
                         // SSH and VS Code may map the listener to a different
                         // browser port. This value only selects the browser origin.

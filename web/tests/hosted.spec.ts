@@ -101,6 +101,7 @@ test('hosted sign-in keeps a private link scoped to its owner and app', async ()
       headers: { Host: 'studio.lumi.test' },
     })
     expect(direct.status()).toBe(403)
+    expect(direct.headers()['x-trace-id']).toMatch(/^[a-f0-9]{32}$/)
     const backend = 'http://127.0.0.1:' + oidc.port
     for (const [host, protocol] of [
       ['studio.lumi.test', 'http'],
