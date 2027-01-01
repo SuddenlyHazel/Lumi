@@ -70,7 +70,7 @@ A successful TCP handshake with the caller’s bridge only proves that the bridg
 
 ## Capacity and failure modes
 
-- A private flow consumes one of 64 slots on each VM and one of 512 on the host. At capacity, new TCP connections fail and UDP packets can drop.
+- Private and forwarded connections share 64 slots per VM and 512 on the host. Each TCP connection or UDP conversation uses one host slot and one slot on each participating VM. At capacity, new TCP connections fail and UDP packets can drop.
 - During startup, the [sending bridge](../guest/network.py) buffers up to 32 packets per UDP conversation and 4 MiB across conversations. [Host ingress](../src/machines/ingress/udp.rs) applies the same packet limit per sender and shares 4 MiB across a publication’s listeners.
 - UDP supports unicast payloads up to 65,507 bytes. Packets can arrive late, out of order, or never arrive. Lumi has no durable queue or replay after restart. Applications that retry writes need a way to recognize duplicates.
 
