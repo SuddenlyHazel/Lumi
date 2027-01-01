@@ -49,6 +49,7 @@ Run `make browsers` once to install Chromium, then run `make verify`. Choose add
 | `./scripts/cargo test --locked --no-default-features` | The studio and storage build without the VM runtime |
 | `make test-pi` | Session recovery, chat import, and connection requests with simulated model responses |
 | `make smoke` | Project tools, Chromium, Pi, checkpoint recovery, fork isolation, publication and release restart in temporary offline VMs |
+| `make test-artifacts` | [Pi builds a Rust counter with SQLite](../web/tests/artifacts.spec.ts), publishes a binary and a folder, updates the app and republishes an older version. Requires KVM and access to Debian mirrors. |
 | `make test-packages` | [Pi installs Lua and its development headers](../web/tests/packages.spec.ts) in a temporary draft, links a C program, publishes and checks access after disabling the network and extended privileges. Requires KVM and access to Debian mirrors. |
 | `make test-vm` | Storage, WebSockets, suspension, recovery, app identity, [TCP and UDP between VMs](../web/tests/network.spec.ts), connection access, [live edits, undo, forks](../web/tests/direct.spec.ts), and [publishing across accounts](../web/tests/published.spec.ts) without an OpenAI key |
 | `make guest` | The project toolchain image in Docker |
@@ -135,7 +136,9 @@ The VM’s lifecycle lock keeps a wake-up from changing the disk during a read. 
 
 ## Trace a published release
 
-The [publication helper](../guest/publication.py) creates a commit with the selected draft tree and no parents. This keeps earlier draft versions private. A Git bundle carries the commit through the worker pipes to the published VM. Neither VM writes a bundle file. The helper pins the commit under `refs/lumi/releases/` on the published disk before starting the app.
+The [publication helper](../guest/publication.py) starts with the saved draft tree. When the app declares [artifacts](apps.md#publish-a-compiled-app), the [collector](../guest/artifacts.py) creates a temporary Git index in the draft VM. It reads source objects from the draft repository and adds the selected outputs to the release. A build runs in a separate checkout of that same source. Without a build command, the collector reads the declared files from the draft workspace. Git tracks the files and their executable bits. The release commit message lists any empty folders to recreate.
+
+The release commit has no parents, keeping earlier draft versions private. A Git bundle carries the commit through the worker pipes to the published VM. Neither VM writes a bundle file. The helper pins the commit under `refs/lumi/releases/` on the published disk before starting the app.
 
 After startup, the [host](../src/machines/publishing.rs) records the draft version and the separate release commit ID in SQLite. On restart, the published VM checks out that commit from its own repository. If installation or the database write fails, Lumi tries to reopen the last accepted release. A rollback restores code and leaves `/data` in place. It can’t reverse writes the app already made.
 

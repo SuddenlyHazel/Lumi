@@ -37,6 +37,7 @@ venv/
 .pytest_cache/
 .next/
 dist/
+target/
 build/
 coverage/
 *.pyc
@@ -57,7 +58,7 @@ credentials.json
 """
 
 
-def git(*args):
+def git(*args, data=None):
     result = subprocess.run(
         [
             "git",
@@ -72,7 +73,7 @@ def git(*args):
             "user.email=agent@lumi.local",
             *args,
         ],
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL if data is None else None, input=data,
         capture_output=True,
         timeout=45,
         check=True,
@@ -103,6 +104,8 @@ def ready(oid):
 
 
 def commit(message):
+    import artifacts
+    artifacts.ignore_outputs()
     git("add", "-A", "--", ".")
     if git("diff", "--cached", "--name-only", "-z"):
         git("commit", "-q", "-m", message)
@@ -215,23 +218,17 @@ def workspace():
         os.close(fd)
 
 
+def unique_keys(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("Duplicate lumi.json key")
+    return obj
+
+
 def service_config(head):
     """Report the committed declarations. An invalid manifest disables routes
     while still letting the owner save the draft and ask Pi to repair it.
     """
-    entry = git("ls-tree", "-l", head, "--", "lumi.json")
-    if not entry:
-        return {}
-    mode, _, blob, size, _ = entry.split()
-    if mode not in ("100644", "100755") or int(size) > MAX_MANIFEST_BYTES:
-        return None
-
-    def unique_keys(pairs):
-        obj = dict(pairs)
-        if len(obj) != len(pairs):
-            raise ValueError("Duplicate lumi.json key")
-        return obj
-
     def finite_number(text):
         number = float(text)
         if not math.isfinite(number):
@@ -248,10 +245,7 @@ def service_config(head):
         return not isinstance(value, (float, list))
 
     try:
-        config = json.loads(git("cat-file", "blob", blob), object_pairs_hook=unique_keys,
-                            parse_float=finite_number, parse_constant=finite_number)
-        if not isinstance(config, dict):
-            return None
+        config = manifest(head, parse_float=finite_number, parse_constant=finite_number)
         services = {key: config[key] for key in ("imports", "exports") if key in config}
         if not fits_receipt(services):
             return None
@@ -291,15 +285,24 @@ def source_stamp():
     return stamp.hexdigest()
 
 
+def manifest(commit, **options):
+    entry = git("ls-tree", "-l", commit, "--", "lumi.json")
+    if not entry:
+        return {}
+    mode, _, blob, size, _ = entry.split()
+    if mode not in ("100644", "100755") or int(size) > MAX_MANIFEST_BYTES:
+        raise ValueError("Invalid lumi.json file")
+    config = json.loads(git("cat-file", "blob", blob), object_pairs_hook=unique_keys, **options)
+    if not isinstance(config, dict):
+        raise ValueError("lumi.json must be an object")
+    return config
+
+
 def install_command(commit):
-    if git("ls-tree", commit, "--", "lumi.json"):
-        config = json.loads(git("show", commit + ":lumi.json"))
-        if not isinstance(config, dict):
-            raise ValueError("lumi.json must be an object")
-        command = config.get("install")
-        if command is not None and (not isinstance(command, str) or not command.strip()):
-            raise ValueError("lumi.json install must be a nonempty command")
-        return command
+    command = manifest(commit).get("install")
+    if command is not None and (not isinstance(command, str) or not command.strip()):
+        raise ValueError("lumi.json install must be a nonempty command")
+    return command
 
 
 def install_directories():
@@ -343,7 +346,7 @@ def install_steps(base, head, *, publishing=False):
     return steps, packages
 
 
-def save_packages(base, head, packages):
+def save_packages(base, head, packages, outputs):
     # A restore can launch successfully but fail to commit on the host.
     # The next sync or edit tells us which package tree the host accepted.
     with tempfile.TemporaryDirectory(dir=ROOT / ".git") as directory:
@@ -355,6 +358,10 @@ def save_packages(base, head, packages):
                 shutil.copy2(path, staging / path.name)
             elif path.is_dir():
                 shutil.copytree(path, staging / path.name, symlinks=True)
+        if outputs:
+            import artifacts
+            (staging / "outputs").mkdir()
+            artifacts.replace(outputs, ROOT, staging / "outputs")
         (staging / "state.json").write_text(json.dumps({
             "base": base, "head": head, "packages": [path.name for path in packages],
         }))
@@ -370,6 +377,10 @@ def settle_packages(accepted):
         return
     state = json.loads((backup / "state.json").read_text())
     if accepted == state["base"]:
+        if (backup / "outputs").is_dir():
+            import artifacts
+            _, roots = artifacts.configuration(manifest(state["head"]))
+            artifacts.replace(roots, backup / "outputs", ROOT)
         for path in install_directories():
             if path.name not in state["packages"]:
                 continue
@@ -399,10 +410,14 @@ def settle_packages(accepted):
 @contextmanager
 def dependencies(base, head, *, publishing=False):
     steps, packages = install_steps(base, head, publishing=publishing)
-    if not steps:
+    # Undo and History must run the restored code, not the previous binary.
+    # The published VM already has the exact build in its release commit.
+    import artifacts
+    build, roots = (None, []) if publishing else artifacts.configuration(manifest(head))
+    if not steps and not build:
         yield
         return
-    save_packages(base, head, packages)
+    save_packages(base, head, packages, roots if build else [])
     try:
         deadline = time.monotonic() + INSTALL_TIMEOUT
         with (DATA / "lumi-server.log").open("ab") as log:
@@ -416,6 +431,9 @@ def dependencies(base, head, *, publishing=False):
                         with suppress(ProcessLookupError):
                             os.killpg(proc.pid, signal.SIGKILL)
                         raise
+        if build:
+            with artifacts.stage(head, build, roots) as (repo, _):
+                artifacts.replace(roots, repo, ROOT)
         yield
     except Exception:
         settle_packages(base)

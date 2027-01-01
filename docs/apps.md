@@ -29,9 +29,7 @@ Yes. Python is optional. A [custom server](#run-a-custom-server) must run as a r
 
 The [default VM image](../guest/Containerfile) leaves out Rust, Cargo, Go and Java. Pi can install tools in its home directory without administrator access. If your operator [allows Debian packages](hosting.md#let-pi-install-debian-packages), Pi can also install tools such as `rustc`, `cargo` or `golang-go` and native libraries such as `libsqlite3-dev` in the draft. Downloads require [Network access](hosting.md#keep-one-app-running-or-change-its-network-access), which allows public services and blocks private IP addresses.
 
-A Rust toolchain installed in the draft stays there. The published app runs in a separate VM. When Lumi runs [installation steps](#keep-dependencies-across-edits) during a publish or restore, they share a 35-second limit. A clean Rust build can take longer. Restoring changes to Rust source, `Cargo.toml` or `Cargo.lock` alone won’t trigger a rebuild.
-
-One option is to save a compatible Linux executable in Git alongside the source and set `"start": "./bin/my-app"` in `lumi.json`. Rebuild and save the executable whenever the source changes.
+Ask Pi to compile the server in the draft and [publish the executable](#publish-a-compiled-app). The published VM can start the server without Rust or Cargo installed. If the executable needs shared libraries, use ones available in the base VM or bundle them with the app.
 
 ### Can I run an MQTT broker?
 
@@ -306,6 +304,28 @@ Lumi forwards requests from the app’s address to port `8080` inside the VM. Lo
 
 Lumi’s proxy removes the browser’s `Authorization` header before forwarding requests. Use [Connections](#connect-an-app-to-a-service) for service credentials.
 
+## Publish a compiled app
+
+Ask Pi to run the build in the draft for preview and to add `build` and `artifacts` to `lumi.json`. For example, a Rust server named `counter` can serve a website from `dist/`. This project includes a script called `build-site.sh` that creates the website.
+
+```json
+{
+  "build": "cargo build --release && sh build-site.sh",
+  "artifacts": ["target/release/counter", "dist/"],
+  "start": "./target/release/counter"
+}
+```
+
+When you publish, Lumi runs `build` as a regular user in a temporary copy of the saved source inside the draft VM. Relative paths start at the project root. The command has ten minutes and uses the draft’s tools and network settings. Install any dependencies the build needs in that copy, for example with `npm ci && npm run build`. The copy starts without the draft’s ignored files, including `node_modules` and previous build outputs.
+
+Lumi adds the listed files and folders to the release. The published VM runs the [usual installation steps](#keep-dependencies-across-edits) and starts the app. It never needs to run `build`. A missing output or a failed build stops publication before the current app goes offline. Ask Pi to check `/data/lumi-build.log` in the draft.
+
+- Use literal paths relative to the project root. Each folder includes its contents recursively. Lumi keeps executable permissions and relative links between declared outputs. Absolute paths, overlapping entries, links outside the outputs and special files are rejected.
+- Declare only generated outputs. Lumi adds the paths to the draft’s local Git exclusions, where they stay even if you remove the declaration. Existing tracked files stay tracked. Updates replace entire artifact folders. Keep records and uploads in `/data`.
+- Keep the total within 128 MiB and 20,000 files and directories. Lumi skips Git metadata and common private files such as `.env`, keys and SQLite databases inside artifact folders. Check that the build itself doesn’t embed secrets or private data in its output.
+- With `build`, **Undo** and **History** rebuild the selected version in the draft. Publish again to update the shared app. If an update fails to start, Lumi can reopen the previous release with its saved artifacts.
+- You can omit `build` to publish existing files from the draft, including ignored outputs. Ask Pi to regenerate these after a restore. Their contents can change between publishes of the same source version.
+
 ## Keep dependencies across edits
 
 During an edit, Pi installs packages directly in the project VM. They survive restarts and carry over to forks. A published app starts in a fresh VM. **Before publishing, ask Pi to record the dependencies and setup steps in the project root.** Lumi also uses these files when you select **Undo** or restore a version from **History**.
@@ -318,7 +338,7 @@ Only Pi can request Debian packages during a draft edit. The setup commands belo
 | `requirements.txt` | When the file changes, Lumi runs `pip install -r requirements.txt`. |
 | `lumi.json` | An `install` command overrides the defaults. Lumi runs it when you publish changed code. During a restore, it runs when the command or a dependency file changes. |
 
-For projects with a separate frontend folder, use an `install` command such as `"cd frontend && npm ci && npm run build"`. Include every required setup step. Publishing copies only files saved in Git, so the command needs to recreate any generated files that Git ignores. Lumi allows 35 seconds for installation. If installation fails, check `/data/lumi-server.log` in the affected VM.
+For projects with a separate frontend folder, use an `install` command such as `"cd frontend && npm ci && npm run build"`. Include every required setup step. For builds that require tools installed in the draft, [publish the outputs as artifacts](#publish-a-compiled-app). Lumi allows 35 seconds for installation, separate from the build. If installation fails, check `/data/lumi-server.log` in the affected VM.
 
 If a restore or publication fails, Lumi can roll back the root `node_modules` directory and the Python virtual environment. For custom installs it also saves the root `dist`, `build`, and `.next` directories. Writes to other locations, including nested build directories and `/data`, can survive a rollback. Keep database migrations and requests to other services separate from package installation.
 
