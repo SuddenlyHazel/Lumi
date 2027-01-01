@@ -18,8 +18,9 @@ use std::{fs, io::Write, net::Ipv4Addr, path::Path, sync::Arc};
 use tokio::{
     io::copy_bidirectional,
     net::{TcpListener, TcpStream},
-    sync::{oneshot, watch},
+    sync::oneshot,
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Span};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
@@ -83,7 +84,7 @@ pub async fn routes<F, Fut, Guard>(
     host_port: u16,
     legacy: Option<u16>,
     auth: Auth,
-    stop: watch::Receiver<()>,
+    stop: CancellationToken,
     resolve: F,
 ) -> Result<Router>
 where
@@ -102,7 +103,7 @@ where
                 move |mut req: Request, next: axum::middleware::Next| {
                     let resolve = resolve.clone();
                     let auth = auth.clone();
-                    let mut stop = stop.clone();
+                    let stop = stop.clone();
                     async move {
                         let host = crate::http::authority(&req);
                         let hosted = auth.hosted().cloned();
@@ -166,7 +167,7 @@ where
                             };
                             tokio::select! {
                                 biased;
-                                _ = stop.changed() => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                                _ = stop.cancelled() => StatusCode::SERVICE_UNAVAILABLE.into_response(),
                                 response = serve => response,
                             }
                         })
@@ -187,12 +188,9 @@ where
             )
         })?;
     let app = serve(Router::new(), Some(port));
-    let mut stop = stop;
     tokio::spawn(async move {
         if let Err(err) = axum::serve(listener, app)
-            .with_graceful_shutdown(async move {
-                let _ = stop.changed().await;
-            })
+            .with_graceful_shutdown(stop.cancelled_owned())
             .await
         {
             tracing::error!(kind = ?err.kind(), "Legacy app listener stopped");
@@ -208,7 +206,7 @@ async fn serve_project<G: RuntimeLease>(
     studio_port: u16,
     listeners: [u16; 2],
     target: Result<(u16, G)>,
-    stop: watch::Receiver<()>,
+    stop: CancellationToken,
 ) -> Response {
     if let Err(err) = &target
         && let Some(crate::project_error::ProjectError::Capacity) = err.downcast_ref()
@@ -376,24 +374,9 @@ fn protect(
     h.remove(header::ACCESS_CONTROL_ALLOW_CREDENTIALS);
     h.remove("clear-site-data");
     // Never set a domain-wide cookie on behalf of a project.
-    let cookies: Vec<_> = h
-        .get_all(header::SET_COOKIE)
-        .iter()
-        .filter(|v| {
-            v.to_str().is_ok_and(|s| {
-                !AppAccess::reserved_cookie(s)
-                    && !s.split(';').skip(1).any(|a| {
-                        a.split_once('=')
-                            .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("domain"))
-                    })
-            })
-        })
-        .cloned()
-        .collect();
-    h.remove(header::SET_COOKIE);
-    for cookie in cookies {
-        h.append(header::SET_COOKIE, cookie);
-    }
+    h.retain(|name, value| {
+        *name != header::SET_COOKIE || value.to_str().is_ok_and(AppAccess::allows_cookie)
+    });
 }
 
 fn strip_hop_headers(h: &mut HeaderMap, websocket: bool) {
@@ -445,7 +428,7 @@ async fn forward<G: RuntimeLease>(
     mut req: Request,
     port: u16,
     guard: G,
-    mut stop: watch::Receiver<()>,
+    stop: CancellationToken,
 ) -> Result<Response> {
     let fallback = if req.method() == Method::GET {
         match req.uri().path() {
@@ -479,17 +462,10 @@ async fn forward<G: RuntimeLease>(
         None
     };
     strip_hop_headers(headers, upgrade);
-    let untrusted: Vec<_> = headers
-        .keys()
-        .filter(|k| {
-            let name = k.as_str().replace('_', "-");
-            name.starts_with("x-forwarded-") || name == "x-real-ip"
-        })
-        .cloned()
-        .collect();
-    for name in untrusted {
-        headers.remove(name);
-    }
+    headers.retain(|name, _| {
+        let name = name.as_str().replace('_', "-");
+        !name.starts_with("x-forwarded-") && name != "x-real-ip"
+    });
     if hosted {
         headers.insert("x-forwarded-host", host.clone());
         headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
@@ -537,7 +513,7 @@ async fn forward<G: RuntimeLease>(
             tokio::select! {
                 _ = stream => (),
                 _ = access.closed() => (),
-                _ = stop.changed() => (),
+                _ = stop.cancelled() => (),
             }
             drop(active);
         }
@@ -721,7 +697,8 @@ mod tests {
             ),
         );
         let id = MachineId::ephemeral();
-        let (_shutdown, stop) = watch::channel(());
+        let stop = CancellationToken::new();
+        let _shutdown = stop.clone().drop_guard();
         let app = routes(
             studio,
             port,
@@ -784,7 +761,8 @@ mod tests {
         let upstream = socket.local_addr()?.port();
         let marks = Arc::new(AtomicUsize::new(0));
         let lease = marks.clone();
-        let (_shutdown, stop) = watch::channel(());
+        let stop = CancellationToken::new();
+        let _shutdown = stop.clone().drop_guard();
         let app = routes(
             Router::new(),
             7842,
@@ -839,7 +817,8 @@ mod tests {
         let upstream = backend.local_addr()?.port();
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let port = listener.local_addr()?.port();
-        let (shutdown, mut stop) = watch::channel(());
+        let stop = CancellationToken::new();
+        let shutdown = stop.clone().drop_guard();
         let app = routes(
             Router::new(),
             port,
@@ -851,9 +830,7 @@ mod tests {
         .await?;
         let server = tokio::spawn(async move {
             axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    let _ = stop.changed().await;
-                })
+                .with_graceful_shutdown(stop.cancelled_owned())
                 .await
         });
         let trial = async {
@@ -902,7 +879,13 @@ mod tests {
             .unwrap();
         let id = context.split('-').nth(1).unwrap();
         assert_eq!(id.len(), 32);
-        conn.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nX-Seen: {id}\r\nX-Trace-Id: forged\r\n\r\ndone").as_bytes()).await?;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\
+             Access-Control-Allow-Origin: *\r\nX-Seen: {id}\r\nX-Trace-Id: forged\r\n\
+             Set-Cookie: a=1\r\nSet-Cookie: forged=1; Domain=localhost\r\n\
+             Set-Cookie: b=2\r\n\r\ndone"
+        );
+        conn.write_all(response.as_bytes()).await?;
         drop(conn);
         let (ws, _) = backend.accept().await?;
         let mut stream = BufReader::new(ws);
@@ -946,7 +929,8 @@ mod tests {
         let (listener, legacy) = bind(dir.path(), 0).await?;
         let port = listener.local_addr()?.port();
         assert!(legacy.is_none());
-        let (shutdown, stop) = watch::channel(());
+        let stop = CancellationToken::new();
+        let shutdown = stop.clone().drop_guard();
         let app = routes(
             Router::new(),
             port,
@@ -975,7 +959,12 @@ mod tests {
         let address = (Ipv4Addr::LOCALHOST, port);
         let trial = async {
             let mut client = TcpStream::connect(address).await?;
-            client.write_all(format!("POST /add?x=1 HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nAuthorization: private\r\nTraceparent: private\r\nTracestate: private\r\nContent-Length: 4\r\n\r\ntest").as_bytes()).await?;
+            let request = format!(
+                "POST /add?x=1 HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\
+                 Authorization: private\r\nX_Forwarded_Extra: private\r\nX-Real_Ip: private\r\n\
+                 Traceparent: private\r\nTracestate: private\r\nContent-Length: 4\r\n\r\ntest"
+            );
+            client.write_all(request.as_bytes()).await?;
             let mut result = String::new();
             client.read_to_string(&mut result).await?;
             assert!(result.starts_with("HTTP/1.1 200"));
@@ -985,6 +974,10 @@ mod tests {
                 .unwrap();
             assert!(result.contains(&format!("x-trace-id: {id}\r\n")));
             assert!(!result.contains("forged"));
+            let cookies = result
+                .lines()
+                .filter_map(|line| line.strip_prefix("set-cookie: "));
+            assert!(cookies.eq(["a=1", "b=2"]));
             assert!(result.ends_with("done"));
             assert!(result.contains(&format!("frame-ancestors 'self' http://127.0.0.1:{port}")));
             assert!(

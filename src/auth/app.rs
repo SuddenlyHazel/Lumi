@@ -1,7 +1,7 @@
 use super::*;
-use axum::http::Method;
+use axum::http::{HeaderValue, Method};
 use sha2::{Digest, Sha256};
-use tokio::sync::watch;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 const MAX_LINKS: usize = 1024;
 const APP: &str = "__Host-lumi-app";
@@ -52,7 +52,18 @@ pub(super) struct Ticket {
 pub(super) struct Grant {
     pub(super) session: String,
     project: MachineId,
-    revoke: watch::Sender<()>,
+    revoke: DropGuard,
+}
+
+impl Session {
+    fn grant(&self, session: String, project: MachineId) -> Grant {
+        // Logout ends every grant. Revoking one app leaves its siblings alive.
+        Grant {
+            session,
+            project,
+            revoke: self.revoke.token().child_token().drop_guard(),
+        }
+    }
 }
 
 // Sign-in happens in a top-level tab. Allow the studio to frame only this
@@ -113,18 +124,22 @@ pub async fn launch(
     let ticket = token();
     // Register before checking access so an unpublish racing the database
     // read can revoke this ticket too. Never disclose it until authorized.
-    p.sessions().tickets.insert(
-        ticket.clone(),
-        Ticket {
-            target,
-            grant: Grant {
-                session,
-                project: id,
-                revoke: watch::channel(()).0,
+    {
+        let mut sessions = p.sessions();
+        let parent = sessions
+            .studio
+            .get(&session)
+            .ok_or(StatusCode::UNAUTHORIZED)?;
+        let grant = parent.grant(session, id);
+        sessions.tickets.insert(
+            ticket.clone(),
+            Ticket {
+                target,
+                grant,
+                expires: Instant::now() + Duration::from_secs(30),
             },
-            expires: Instant::now() + Duration::from_secs(30),
-        },
-    );
+        );
+    }
     let allowed = tokio::task::spawn_blocking(move || -> Result<bool> {
         Ok(site.owns(id, &user.id)? || site.is_published(id)?)
     })
@@ -234,13 +249,11 @@ fn redeem(p: &Provider, id: MachineId, req: &Request) -> Response {
     drop(s);
     tracing::debug!(project_id = %id, "App session established");
     let mut response = Redirect::to(&target).into_response();
-    set_cookie(
-        &mut response,
-        APP,
-        &key,
-        ttl,
-        "Secure; SameSite=None; Partitioned",
-    );
+    let cookie = Cookie::build((APP, key))
+        .secure(true)
+        .same_site(SameSite::None)
+        .partitioned(true);
+    set_cookie(&mut response, cookie, ttl);
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -254,19 +267,16 @@ fn redeem(p: &Provider, id: MachineId, req: &Request) -> Response {
 pub struct AppAccess {
     id: Option<String>,
     name: String,
-    revoke: Option<(watch::Receiver<()>, Instant)>,
-    app_revoke: Option<watch::Receiver<()>>,
+    revoke: Option<(CancellationToken, Instant)>,
 }
 
 impl AppAccess {
     pub async fn closed(self) {
-        let (Some((mut revoke, until)), Some(mut app_revoke)) = (self.revoke, self.app_revoke)
-        else {
+        let Some((revoke, until)) = self.revoke else {
             return std::future::pending::<()>().await;
         };
         tokio::select! {
-            _ = revoke.changed() => (),
-            _ = app_revoke.changed() => (),
+            _ = revoke.cancelled() => (),
             _ = tokio::time::sleep_until(until.into()) => (),
         }
     }
@@ -274,13 +284,9 @@ impl AppAccess {
     // Preserve app-owned cookies while removing all Lumi credentials, including
     // duplicates. Set the verified identity only after filtering hop headers.
     pub fn apply(&self, h: &mut HeaderMap) {
-        let cookies = h
-            .get_all(header::COOKIE)
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .flat_map(|v| v.split(';'))
-            .map(str::trim)
-            .filter(|s| s.split_once('=').is_some_and(|(name, _)| !reserved(name)))
+        let cookies = cookies(h)
+            .filter(|c| !reserved(c.name()))
+            .map(|c| c.to_string())
             .collect::<Vec<_>>()
             .join("; ");
         h.remove(header::COOKIE);
@@ -289,21 +295,20 @@ impl AppAccess {
         {
             h.insert(header::COOKIE, value);
         }
-        let remove: Vec<_> = h
-            .keys()
-            .filter(|k| k.as_str().replace('_', "-").starts_with("x-lumi-"))
-            .cloned()
-            .collect();
-        for name in remove {
-            h.remove(name);
-        }
+        h.retain(|name, _| !name.as_str().replace('_', "-").starts_with("x-lumi-"));
         if let Some(id) = &self.id {
             h.insert("x-lumi-user-id", HeaderValue::from_str(id).unwrap());
         }
     }
 
-    pub fn reserved_cookie(raw: &str) -> bool {
-        raw.split_once('=').is_none_or(|(name, _)| reserved(name))
+    pub fn allows_cookie(raw: &str) -> bool {
+        // Inspect every name/value pair, including empty or repeated Domain
+        // attributes that a parsed Set-Cookie could discard.
+        let mut fields = Cookie::split_parse(raw);
+        matches!(fields.next(), Some(Ok(c)) if !reserved(c.name()))
+            && !fields
+                .flatten()
+                .any(|c| c.name().eq_ignore_ascii_case("domain"))
     }
 }
 
@@ -396,15 +401,13 @@ impl Auth {
             AppAccess {
                 id: Some(hex::encode(digest)),
                 name: parent.user.name.clone(),
-                revoke: Some((parent.revoke.subscribe(), parent.expires)),
-                app_revoke: Some(grant.revoke.subscribe()),
+                revoke: Some((grant.revoke.token().clone(), parent.expires)),
             }
         } else {
             AppAccess {
                 id: None,
                 name: "Local user".into(),
                 revoke: None,
-                app_revoke: None,
             }
         };
         if req.uri().path() == "/lumi/auth/me" {
@@ -421,6 +424,23 @@ impl Auth {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revoking_one_grant_preserves_siblings_until_logout() {
+        let session = Session {
+            user: User::local(),
+            expires: Instant::now() + Duration::from_secs(60),
+            revoke: CancellationToken::new().drop_guard(),
+        };
+        let first = session.grant("session".into(), MachineId::ephemeral());
+        let second = session.grant("session".into(), MachineId::ephemeral());
+        let first_stream = first.revoke.token().clone();
+        drop(first);
+        assert!(first_stream.is_cancelled());
+        assert!(!second.revoke.token().is_cancelled());
+        drop(session);
+        assert!(second.revoke.token().is_cancelled());
+    }
 
     #[test]
     fn links_stay_on_one_app() {
@@ -457,14 +477,19 @@ mod tests {
             id: Some("verified".into()),
             name: "Alice".into(),
             revoke: None,
-            app_revoke: None,
         };
         access.apply(&mut h);
         assert_eq!(h[header::COOKIE], "theme=dark; filter=open");
         assert_eq!(h["x-lumi-user-id"], "verified");
         assert!(!h.contains_key("x_lumi_user_id"));
         assert!(!h.contains_key("x-lumi-test"));
-        assert!(AppAccess::reserved_cookie("__Host-lumi-app=value; Path=/"));
+        assert!(!AppAccess::allows_cookie("__Host-lumi-app=value; Path=/"));
+        assert!(!AppAccess::allows_cookie(
+            "theme=dark; DoMaIn = .example.org"
+        ));
+        assert!(!AppAccess::allows_cookie("theme=dark; Domain="));
+        assert!(!AppAccess::allows_cookie("invalid"));
+        assert!(AppAccess::allows_cookie("theme=dark; Path=/; HttpOnly"));
         access.id = None;
         access.apply(&mut h);
         assert!(!h.contains_key("x-lumi-user-id"));

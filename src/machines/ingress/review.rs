@@ -216,7 +216,7 @@ impl Pool {
             let changed = tx.execute(
                 "UPDATE OR IGNORE port_requests SET status=?1, listen=?2
                  WHERE id=?3 AND project=?4 AND status=?5",
-                params![status.as_str(), address.map(|a| a.to_string()), id, project, expected.as_str()],
+                params![status.as_ref(), address.map(|a| a.to_string()), id, project, expected.as_ref()],
             )?;
             ensure!(
                 changed == 1,
@@ -233,7 +233,7 @@ impl Pool {
                 live.ports.remove((protocol, old)).await;
             }
         }
-        tracing::info!(request_id=id, project_id=%project, status=status.as_str(), automatic=policy_revision.is_some(), "Reviewed host port request");
+        tracing::info!(request_id=id, project_id=%project, status=status.as_ref(), automatic=policy_revision.is_some(), "Reviewed host port request");
         Ok(json!({"status":status,"listen":address}))
     }
 }

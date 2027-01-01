@@ -1,15 +1,17 @@
 //! Studio sessions live only on the host. An app origin exchanges a one-use
 //! launch ticket for an independent, project-scoped cookie. No provider token,
 //! studio credential or launch ticket reaches project code.
+pub use crate::oidc::Identity as User;
 use crate::oidc::{Oidc, Pending};
 use crate::prelude::*;
 use axum::{
     Extension, Json,
     extract::{Path, Query, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Redirect, Response},
 };
+use cookie::{Cookie, CookieBuilder, SameSite};
 use std::{
     collections::{HashMap, hash_map::Entry},
     env, fs,
@@ -23,14 +25,6 @@ const BINDING: &str = "lumi-login";
 const HOST_SESSION: &str = "__Host-lumi-session";
 const HOST_BINDING: &str = "__Host-lumi-login";
 const LIFETIME: u64 = 12 * 3600;
-
-#[derive(Clone, Serialize)]
-pub struct User {
-    pub id: String,
-    pub name: String,
-    username: Option<String>,
-    email: Option<String>,
-}
 
 impl User {
     fn local() -> Self {
@@ -47,7 +41,7 @@ struct Session {
     user: User,
     expires: Instant,
     #[cfg(feature = "microvm")]
-    revoke: tokio::sync::watch::Sender<()>,
+    revoke: tokio_util::sync::DropGuard,
 }
 
 struct Attempt {
@@ -86,12 +80,10 @@ impl Provider {
     }
 
     fn set_cookie(&self, res: &mut Response, name: &'static str, value: &str, ttl: u64) {
-        let attrs = if self.hosted.is_some() {
-            "Secure; SameSite=Lax"
-        } else {
-            "SameSite=Lax"
-        };
-        set_cookie(res, self.cookie_name(name), value, ttl, attrs);
+        let cookie = Cookie::build((self.cookie_name(name), value))
+            .secure(self.hosted.is_some())
+            .same_site(SameSite::Lax);
+        set_cookie(res, cookie, ttl);
     }
 
     fn sessions(&self) -> std::sync::MutexGuard<'_, Sessions> {
@@ -187,23 +179,30 @@ impl Auth {
     }
 }
 
-fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    let mut matches = headers
+fn cookies(headers: &HeaderMap) -> impl Iterator<Item = Cookie<'_>> {
+    headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|h| h.to_str().ok())
-        .flat_map(|s| s.split(';'))
-        .filter_map(|part| part.trim().split_once('='))
-        .filter(|(k, _)| *k == name);
-    let (_, value) = matches.next()?;
+        .flat_map(Cookie::split_parse)
+        .flatten()
+}
+
+fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let mut matches = cookies(headers).filter(|c| c.name() == name);
+    let value = matches.next()?.value_raw()?;
     (matches.next().is_none() && !value.is_empty()).then_some(value)
 }
 
-fn set_cookie(response: &mut Response, name: &str, value: &str, ttl: u64, attrs: &str) {
-    let v = format!("{name}={value}; Path=/; HttpOnly; Max-Age={ttl}; {attrs}");
+fn set_cookie(response: &mut Response, cookie: CookieBuilder<'_>, ttl: u64) {
+    let cookie = cookie
+        .path("/")
+        .http_only(true)
+        .max_age(cookie::time::Duration::seconds(ttl as i64))
+        .build();
     response
         .headers_mut()
-        .append(header::SET_COOKIE, HeaderValue::from_str(&v).unwrap());
+        .append(header::SET_COOKIE, cookie.to_string().parse().unwrap());
 }
 
 fn token() -> String {
@@ -320,19 +319,13 @@ pub async fn callback(
     let Some(code) = q.code.filter(|s| !s.is_empty()) else {
         return fail("missing_code");
     };
-    let Ok(identity) = p
+    let Ok(user) = p
         .oidc
         .finish(code, attempt.pending)
         .instrument(tracing::info_span!("oidc.verify"))
         .await
     else {
         return fail("exchange_or_verification_failed");
-    };
-    let user = User {
-        id: identity.id,
-        name: identity.name,
-        username: identity.username,
-        email: identity.email,
     };
     let key = token();
     let mut s = p.sessions();
@@ -345,7 +338,7 @@ pub async fn callback(
             user,
             expires: Instant::now() + Duration::from_secs(LIFETIME),
             #[cfg(feature = "microvm")]
-            revoke: tokio::sync::watch::channel(()).0,
+            revoke: tokio_util::sync::CancellationToken::new().drop_guard(),
         },
     );
     drop(s);
@@ -388,3 +381,24 @@ mod app;
 pub use app::{AppAccess, launch};
 #[cfg(feature = "microvm")]
 use app::{Grant, Ticket};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_cookie_must_be_unique_and_nonempty() {
+        let mut h = HeaderMap::new();
+        h.append(header::COOKIE, "lumi-session=; theme=dark".parse().unwrap());
+        assert_eq!(cookie(&h, SESSION), None);
+        h.append(header::COOKIE, "lumi-session=abc".parse().unwrap());
+        assert_eq!(cookie(&h, SESSION), None);
+        h.insert(
+            header::COOKIE,
+            "theme=dark; lumi-session=abc".parse().unwrap(),
+        );
+        assert_eq!(cookie(&h, SESSION), Some("abc"));
+        h.append(header::COOKIE, "lumi-session=abc".parse().unwrap());
+        assert_eq!(cookie(&h, SESSION), None);
+    }
+}

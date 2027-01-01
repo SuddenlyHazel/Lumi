@@ -7,26 +7,18 @@
 //! traffic to the candidate configuration.
 
 use crate::prelude::*;
-use rmcp::schemars;
+use rmcp::schemars::{self, JsonSchema};
 #[cfg(any(test, feature = "microvm"))]
 use rusqlite::params;
-use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ValueRef};
 use std::collections::BTreeMap;
+use strum::AsRefStr;
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize, JsonSchema, AsRefStr)]
+#[strum(serialize_all = "lowercase")]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Protocol {
     Tcp,
     Udp,
-}
-
-impl Protocol {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Tcp => "tcp",
-            Self::Udp => "udp",
-        }
-    }
 }
 
 /// A guest listener. External clients need a binding on the VM network interface.
@@ -55,12 +47,6 @@ pub(crate) struct Config {
     pub exports: BTreeMap<String, Export>,
 }
 
-impl FromSql for Config {
-    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
-        serde_json::from_str(value.as_str()?).map_err(FromSqlError::other)
-    }
-}
-
 /// Guest processes run unprivileged. The web server and bridge own
 /// their ports on all interfaces, including the import addresses.
 pub(crate) fn guest_port(port: u16) -> bool {
@@ -68,11 +54,9 @@ pub(crate) fn guest_port(port: u16) -> bool {
 }
 
 pub(crate) fn name(s: &str) -> bool {
-    (1..=63).contains(&s.len())
-        && !s.starts_with('-')
-        && !s.ends_with('-')
-        && s.bytes()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+    hostname_validator::is_valid(s)
+        && !s.contains('.')
+        && !s.bytes().any(|b| b.is_ascii_uppercase())
 }
 
 #[cfg(any(test, feature = "microvm"))]

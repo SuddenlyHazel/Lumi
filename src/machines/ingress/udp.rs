@@ -1,12 +1,10 @@
 //! A UDP peer is the sender's IP and port on this particular listener. Each
 //! peer gets a queue while the VM wakes and a dedicated reply path once ready.
 use super::*;
-use crate::network::{MAX_UDP, UDP_IDLE};
+use crate::network::{MAX_UDP, UDP_IDLE, udp_frames};
+use futures_util::{SinkExt, TryStreamExt};
 use std::net::SocketAddr;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    sync::{Notify, mpsc, mpsc::error::TrySendError},
-};
+use tokio::sync::{Notify, mpsc, mpsc::error::TrySendError};
 
 /// Count packets that never left the host queue, including those left
 /// in a queue after a failed wake or a change of publication.
@@ -97,27 +95,23 @@ async fn relay(
     peer: SocketAddr,
 ) -> Result<()> {
     let activity = Notify::new();
-    let (mut reader, mut writer) = guest.split();
+    let (mut reader, mut writer) = udp_frames(&mut guest);
     // Keep the two loops independent. Receiving another datagram must never
     // cancel a partial read of the length or payload of an earlier reply.
     let send = async {
         while let Some(mut packet) = packets.recv().await {
-            writer.write_u16(packet.data.len() as u16).await?;
-            writer.write_all(&packet.data).await?;
+            writer.send(packet.data.as_ref()).await?;
             packet.dropped = None;
             activity.notify_one();
         }
         Ok(())
     };
     let receive = async {
-        let mut buffer = vec![0; MAX_UDP];
-        loop {
-            let len = reader.read_u16().await? as usize;
-            ensure!(len <= MAX_UDP, "Oversized UDP reply.");
-            reader.read_exact(&mut buffer[..len]).await?;
-            socket.send_to(&buffer[..len], peer).await?;
+        while let Some(packet) = reader.try_next().await? {
+            socket.send_to(&packet, peer).await?;
             activity.notify_one();
         }
+        Ok(())
     };
     tokio::select! {
         result = send => result,

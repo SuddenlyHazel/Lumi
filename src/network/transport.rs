@@ -7,6 +7,7 @@
 
 use crate::{prelude::*, services::Protocol};
 use axum::body::Bytes;
+use futures_util::{SinkExt, TryStreamExt};
 use iroh::{
     EndpointAddr, NetReportConfig, RelayMode, SecretKey,
     endpoint::{
@@ -20,12 +21,13 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional, join},
+    io::{AsyncReadExt, copy_bidirectional, join},
     net::TcpStream,
     runtime::Handle,
     sync::{Mutex, Notify},
     time::timeout,
 };
+use tokio_util::codec::{FramedWrite, LengthDelimitedCodec};
 
 const ALPN: &[u8] = b"lumi/network/1";
 const HANDSHAKE: Duration = Duration::from_secs(5);
@@ -236,22 +238,32 @@ async fn udp(
     }
 }
 
+/// Keep the length prefix buffered until the payload is complete. Otherwise
+/// EOF just after a nonzero length would look like a clean disconnect.
+pub(crate) fn udp_frames(
+    socket: &mut TcpStream,
+) -> (
+    impl futures_util::Stream<Item = std::io::Result<Bytes>> + Unpin,
+    FramedWrite<tokio::net::tcp::WriteHalf<'_>, LengthDelimitedCodec>,
+) {
+    let (read, write) = socket.split();
+    let mut codec = LengthDelimitedCodec::builder();
+    codec.length_field_type::<u16>().max_frame_length(MAX_UDP);
+    let writer = codec.new_write(write);
+    let reader = codec
+        .num_skip(0)
+        .length_adjustment(2)
+        .new_read(read)
+        .map_ok(|frame| frame.freeze().slice(2..));
+    (reader, writer)
+}
+
 /// Each UDP conversation has its own connection, so the QUIC datagram
 /// carries exactly one payload. Only the TCP links need a two-byte length.
 async fn udp_bridge(socket: &mut TcpStream, peer: &Connection, activity: &Notify) -> Result<()> {
-    let (mut read, mut write) = socket.split();
+    let (mut read, mut write) = udp_frames(socket);
     let forward = async {
-        loop {
-            let mut size = [0; 2];
-            if read.read(&mut size[..1]).await? == 0 {
-                return Ok(());
-            }
-            read.read_exact(&mut size[1..]).await?;
-            let len = usize::from(u16::from_be_bytes(size));
-            ensure!(len <= MAX_UDP, "Oversized UDP frame");
-            let mut data = vec![0; len];
-            read.read_exact(&mut data).await?;
-            let packet = Bytes::from(data);
+        while let Some(packet) = read.try_next().await? {
             match peer.send_datagram_wait(packet.clone()).await {
                 Ok(()) => (),
                 // This packet was never queued. Carry it whole on a stream
@@ -264,6 +276,7 @@ async fn udp_bridge(socket: &mut TcpStream, peer: &Connection, activity: &Notify
                 Err(err) => return Err(err.into()),
             }
         }
+        Ok(())
     };
     let receive = async {
         loop {
@@ -271,9 +284,7 @@ async fn udp_bridge(socket: &mut TcpStream, peer: &Connection, activity: &Notify
                 data = peer.read_datagram() => data?,
                 stream = peer.accept_uni() => Bytes::from(stream?.read_to_end(MAX_UDP).await?),
             };
-            ensure!(packet.len() <= MAX_UDP, "Oversized UDP datagram");
-            write.write_u16(packet.len() as u16).await?;
-            write.write_all(&packet).await?;
+            write.send(packet).await?;
             activity.notify_one();
         }
     };
@@ -287,7 +298,7 @@ async fn udp_bridge(socket: &mut TcpStream, peer: &Connection, activity: &Notify
 mod tests {
     use super::*;
     use std::fs;
-    use tokio::{net::TcpListener, time::sleep};
+    use tokio::{io::AsyncWriteExt, net::TcpListener, time::sleep};
 
     async fn machine() -> Result<Endpoint> {
         Endpoint::bind(SecretKey::generate()).await
@@ -495,7 +506,7 @@ mod tests {
     #[tokio::test]
     async fn partial_or_oversized_udp_frames_end_the_conversation() -> Result<()> {
         let (a, b) = tokio::try_join!(machine(), machine())?;
-        for frame in [&[0u8][..], &[0, 3, 1], &[0xff, 0xff]] {
+        for frame in [&[0u8][..], &[0, 3], &[0, 3, 1], &[0xff, 0xff]] {
             let (mut client, left) = sockets().await?;
             let (_server, right) = sockets().await?;
             let task = relay(

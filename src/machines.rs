@@ -416,7 +416,7 @@ async fn invoke(
     input: Option<Value>,
 ) -> Result<Vec<u8>> {
     let root = root.to_owned();
-    command(id, op.as_str(), move || vm::call(&root, id, op, input)).await
+    command(id, op.into(), move || vm::call(&root, id, op, input)).await
 }
 
 /// Trace a background job independently of HTTP requests and report success

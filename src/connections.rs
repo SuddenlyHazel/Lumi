@@ -51,19 +51,11 @@ pub fn validate(name: &str, host: &str) -> bool {
         && !["LUMI_", "SMOLVM_", "SMOL_", "LD_", "DYLD_"]
             .iter()
             .any(|s| name.starts_with(s))
-        && host.len() <= 253
+        && crate::hosting::dns_name(host)
         && !last.bytes().all(|c| c.is_ascii_digit())
         && !last
             .strip_prefix("0x")
             .is_some_and(|s| s.bytes().all(|c| c.is_ascii_hexdigit()))
-        && host.split('.').all(|label| {
-            (1..=63).contains(&label.len())
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-        })
 }
 
 fn metadata(site: &Workspace, owner: &str, project: Option<MachineId>) -> Result<Vec<Metadata>> {
@@ -366,10 +358,13 @@ impl Write {
     }
 }
 
+type WriteContext = (State<Workspace>, Extension<Pool>, Extension<User>);
+
 // Serialize grant changes with rotations and deletions so a VM cannot start
 // with stale credentials between finding affected projects and committing.
 // Finish the transition even if the browser disconnects during a VM stop.
-async fn modify(site: Workspace, pool: Pool, user: User, change: Change) -> Reply {
+async fn modify(context: WriteContext, change: Change) -> Reply {
+    let (State(site), Extension(pool), Extension(user)) = context;
     static WRITES: Mutex<()> = Mutex::const_new(());
     tokio::spawn(
         async move {
@@ -416,57 +411,29 @@ async fn project_list(
 }
 
 // Suppress JSON deserialization details. They may include a submitted token.
-async fn create(
-    State(site): State<Workspace>,
-    Extension(pool): Extension<Pool>,
-    Extension(user): Extension<User>,
-    input: Result<Json<Create>, JsonRejection>,
-) -> Reply {
-    modify(
-        site,
-        pool,
-        user,
-        Change::Create(input.map_err(|_| INVALID)?.0),
-    )
-    .await
+async fn create(context: WriteContext, input: Result<Json<Create>, JsonRejection>) -> Reply {
+    modify(context, Change::Create(input.map_err(|_| INVALID)?.0)).await
 }
+
 async fn rotate(
-    State(site): State<Workspace>,
-    Extension(pool): Extension<Pool>,
-    Extension(user): Extension<User>,
+    context: WriteContext,
     Path(id): Path<Uuid>,
     input: Result<Json<Rotate>, JsonRejection>,
 ) -> Reply {
-    modify(
-        site,
-        pool,
-        user,
-        Change::Rotate(id, input.map_err(|_| INVALID)?.0),
-    )
-    .await
+    modify(context, Change::Rotate(id, input.map_err(|_| INVALID)?.0)).await
 }
-async fn delete(
-    State(site): State<Workspace>,
-    Extension(pool): Extension<Pool>,
-    Extension(user): Extension<User>,
-    Path(id): Path<Uuid>,
-) -> Reply {
-    modify(site, pool, user, Change::Delete(id)).await
+
+async fn delete(context: WriteContext, Path(id): Path<Uuid>) -> Reply {
+    modify(context, Change::Delete(id)).await
 }
+
 async fn grant(
-    State(site): State<Workspace>,
-    Extension(pool): Extension<Pool>,
-    Extension(user): Extension<User>,
+    context: WriteContext,
     Path((project, id)): Path<(MachineId, Uuid)>,
     input: Result<Json<Grant>, JsonRejection>,
 ) -> Reply {
-    modify(
-        site,
-        pool,
-        user,
-        Change::Grant(id, project, input.map_err(|_| INVALID)?.enabled),
-    )
-    .await
+    let enabled = input.map_err(|_| INVALID)?.enabled;
+    modify(context, Change::Grant(id, project, enabled)).await
 }
 
 pub fn router() -> Router<Workspace> {

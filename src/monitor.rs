@@ -19,7 +19,8 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{net::TcpListener, sync::watch};
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
 
 struct Metrics {
     wake: HistogramVec,
@@ -199,7 +200,7 @@ pub fn start(
     bound: Option<Listener>,
     site: &Workspace,
     pool: Pool,
-    mut shutdown: watch::Receiver<()>,
+    shutdown: CancellationToken,
 ) -> Arc<AtomicBool> {
     let ready = Arc::new(AtomicBool::new(false));
     let Some(Listener {
@@ -239,7 +240,7 @@ pub fn start(
     let closing = ready.clone();
     tokio::spawn(async move {
         let stop = async move {
-            let _ = shutdown.changed().await;
+            shutdown.cancelled().await;
             closing.store(false, Ordering::Release);
         };
         if axum::serve(listener, router)
@@ -269,7 +270,8 @@ mod tests {
             token: "Bearer fixture-only".into(),
             port: address.port(),
         };
-        let (_shutdown, draining) = watch::channel(());
+        let draining = CancellationToken::new();
+        let _shutdown = draining.clone().drop_guard();
         let _ready = start(Some(bound), &site, pool.clone(), draining);
         let client = reqwest::Client::builder().no_proxy().build()?;
         let get = |path: &str| client.get(format!("http://{address}/{path}"));

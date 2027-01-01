@@ -736,6 +736,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cookie"
+version = "0.18.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6d1051564d50bd034562c2205b1757823903e6bdf5f9cc4b0bb1d3d757889010"
+dependencies = [
+ "time",
+ "version_check",
+]
+
+[[package]]
 name = "cordyceps"
 version = "0.3.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2004,6 +2014,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "hostname-validator"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f558a64ac9af88b5ba400d99b579451af0d39c6d360980045b91aac966d705e2"
+
+[[package]]
 name = "http"
 version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2969,15 +2985,19 @@ dependencies = [
  "cfg-if",
  "chacha20poly1305",
  "clap",
+ "cookie",
  "data-encoding",
  "data-encoding-macro",
+ "derive_more",
  "ext4-view",
  "flate2",
+ "futures-util",
  "gix-hash",
  "gix-object",
  "gix-pack",
  "gix-zlib",
  "hex",
+ "hostname-validator",
  "http-body",
  "hyper",
  "hyper-util",
@@ -2996,19 +3016,24 @@ dependencies = [
  "prost",
  "reqwest 0.13.6",
  "rmcp",
+ "rune-sse",
  "rusqlite",
+ "rusqlite-from-row",
  "rustix 1.1.7",
  "secrecy",
  "serde",
  "serde_json",
+ "serde_with",
  "sha2 0.11.3",
  "similar",
  "smolvm",
+ "strum",
  "tar",
  "tempfile",
  "thiserror 2.0.27",
  "tokio",
  "tokio-stream",
+ "tokio-util",
  "tower",
  "tower-http 0.7.1",
  "tracing",
@@ -4880,6 +4905,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-sse"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "435e83d5a529c6cedc13520a7cad2b2c5e7c676c79ca3f07244f28f9f74deb8e"
+dependencies = [
+ "thiserror 2.0.27",
+]
+
+[[package]]
 name = "rusqlite"
 version = "0.41.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4890,8 +4924,30 @@ dependencies = [
  "fallible-streaming-iterator",
  "hashlink",
  "libsqlite3-sys",
+ "serde_json",
  "smallvec",
  "sqlite-wasm-rs",
+]
+
+[[package]]
+name = "rusqlite-from-row"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "376bea5f66af862d587231df1a49a3c46225724fdb7d5f6219ccdcb9b005a96b"
+dependencies = [
+ "rusqlite",
+ "rusqlite-from-row-derive",
+]
+
+[[package]]
+name = "rusqlite-from-row-derive"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b3fcca10bf07e0bc9d80c6abf59e7efae6d288dd5c6b4e98545402f4ada79df"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

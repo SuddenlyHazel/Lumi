@@ -19,7 +19,7 @@ impl Pool {
         Link::configure(&unit.node, &self.0.site, unit.id, route, config).await
     }
 
-    /// The link drops its only lifetime sender on restart, stop, or config
+    /// The link cancels pending imports on restart, stop, or config
     /// replacement. A waiting accept must never keep the pool alive.
     pub(super) fn listen(&self, id: MachineId, link: &Link) {
         let weak = Arc::downgrade(&self.0);
@@ -27,11 +27,11 @@ impl Pool {
             let Some(inner) = weak.upgrade() else { return };
             let opened = Instant::now();
             let pool = Pool(inner);
-            let mut closed = request.end.clone();
+            let closed = request.end.clone();
             tokio::spawn(async move {
                 tokio::select! {
                     biased;
-                    _ = closed.changed() => (),
+                    _ = closed.cancelled() => (),
                     _ = pool.serve_import(id, request, opened) => (),
                 }
             });
@@ -102,7 +102,7 @@ impl Pool {
         // Never hold a caller's lifecycle lock while waiting for the
         // destination. Two services may call each other at the same time.
         let live = source.state.lock().await;
-        if !matches!(request.end.has_changed(), Ok(false)) {
+        if request.end.is_cancelled() {
             return;
         }
         let Ok((_, _source_lease)) = live.pin(&source) else {

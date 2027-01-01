@@ -14,12 +14,18 @@ microvm = [
     "dep:reqwest", "dep:secrecy", "dep:chacha20poly1305",
     "dep:tokio-stream", "dep:hyper", "dep:hyper-util", "dep:opentelemetry-http",
     "dep:prometheus", "dep:rustix",
+    "tokio-util/codec", "dep:futures-util", "dep:rune-sse",
 ]
 
 [dependencies]
 # One host process, HTTP and asset delivery
 # The studio also creates and reads machine identities without a VM runtime.
 ipnet = "2"
+hostname-validator = "1.1"
+cookie = "0.18"
+tokio-util = { version = "0.7.20", features = ["rt"] }
+futures-util = { version = "0.3", features = ["sink"], optional = true }
+rune-sse = { version = "0.2", optional = true }
 prometheus = { version = "0.14", default-features = false, features = ["process"], optional = true }
 rustix = { version = "1", features = ["fs"], optional = true }
 iroh-base = { version = "=1.7.0", default-features = false, features = ["key"] }
@@ -51,9 +57,13 @@ opentelemetry_sdk = { version = "0.33", default-features = false, features = ["t
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client", "reqwest-rustls"] }
 
 # Application data, sessions and model gateway
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled", "serde_json"] }
+rusqlite-from-row = "0.2.5"
+derive_more = { version = "2", default-features = false, features = ["add_assign"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_with = { version = "3", default-features = false, features = ["macros"] }
+strum = { version = "0.28", features = ["derive"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 reqwest = { optional = true, version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
 secrecy = { version = "0.10", optional = true }

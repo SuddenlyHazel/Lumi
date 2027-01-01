@@ -90,7 +90,7 @@ pub fn worker(root: &Path, id: MachineId, action: Operation) -> Command {
     command
         .arg("_machine")
         .arg(id.to_string())
-        .arg(action.as_str())
+        .arg(<&str>::from(action))
         // Guest programs and runtime errors may print project contents.
         // Only the offline smoke command opts into these diagnostics.
         .stderr(Stdio::null())
@@ -142,6 +142,14 @@ fn exec(rt: &EmbeddedRuntime, name: &str, cmd: Vec<String>) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+// These modules can remain loaded across a warm resume. Check the installed
+// versions before replacing them, so a change forces a cold boot.
+const RESIDENT_MODULES: &[(&str, &[u8])] = &[
+    ("network.py", include_bytes!("../guest/network.py")),
+    ("publication.py", include_bytes!("../guest/publication.py")),
+    ("serve.py", include_bytes!("../guest/serve.py")),
+];
+
 fn install(rt: &EmbeddedRuntime, name: &str) -> Result<()> {
     exec(
         rt,
@@ -152,35 +160,18 @@ fn install(rt: &EmbeddedRuntime, name: &str) -> Result<()> {
             include_str!("../guest/boot.sh").into(),
         ],
     )?;
-    for (file, data) in [
-        ("agent.mjs", include_bytes!("../guest/agent.mjs").as_slice()),
-        ("pi.mjs", include_bytes!("../guest/pi.mjs").as_slice()),
-        (
-            "network.py",
-            include_bytes!("../guest/network.py").as_slice(),
-        ),
-        (
-            "project.py",
-            include_bytes!("../guest/project.py").as_slice(),
-        ),
-        (
-            "publication.py",
-            include_bytes!("../guest/publication.py").as_slice(),
-        ),
-        ("serve.py", include_bytes!("../guest/serve.py").as_slice()),
-        (
-            "browser.cjs",
-            include_bytes!("../guest/browser.cjs").as_slice(),
-        ),
-        (
-            "carbon.js",
-            include_bytes!("../web/dist/runtime/carbon.js").as_slice(),
-        ),
+    const FILES: &[(&str, &[u8])] = &[
+        ("agent.mjs", include_bytes!("../guest/agent.mjs")),
+        ("pi.mjs", include_bytes!("../guest/pi.mjs")),
+        ("project.py", include_bytes!("../guest/project.py")),
+        ("browser.cjs", include_bytes!("../guest/browser.cjs")),
+        ("carbon.js", include_bytes!("../web/dist/runtime/carbon.js")),
         (
             "echarts.js",
-            include_bytes!("../web/dist/runtime/echarts.js").as_slice(),
+            include_bytes!("../web/dist/runtime/echarts.js"),
         ),
-    ] {
+    ];
+    for (file, data) in FILES.iter().chain(RESIDENT_MODULES) {
         rt.write_file(
             name,
             &format!("/opt/debian/opt/lumi/{file}"),
@@ -206,21 +197,13 @@ fn stop_connected(rt: &EmbeddedRuntime, name: &str) -> Result<()> {
     Ok(())
 }
 
-// A resumed process keeps its loaded modules even after install replaces the
-// files on disk. Check them before installation so changed tools get a cold boot.
 fn resume_compatible(read: impl Fn(&str) -> Option<Vec<u8>>) -> bool {
-    const FILES: &[(&str, &[u8])] = &[
-        (
-            "package-lock.json",
-            include_bytes!("../guest/package-lock.json"),
-        ),
-        ("network.py", include_bytes!("../guest/network.py")),
-        ("publication.py", include_bytes!("../guest/publication.py")),
-        ("serve.py", include_bytes!("../guest/serve.py")),
-    ];
-    FILES
-        .iter()
-        .all(|&(file, expected)| read(file).as_deref() == Some(expected))
+    // The package lock ships in the tools bundle and is never overwritten here.
+    read("package-lock.json").as_deref()
+        == Some(include_bytes!("../guest/package-lock.json").as_slice())
+        && RESIDENT_MODULES
+            .iter()
+            .all(|&(file, expected)| read(file).as_deref() == Some(expected))
 }
 
 fn boot(
@@ -433,13 +416,7 @@ pub fn operation(id: MachineId, action: Operation) -> Result<ExitCode> {
             return relay(
                 &rt,
                 name,
-                guest(&[
-                    "python3",
-                    "-I",
-                    "-u",
-                    "/opt/lumi/project.py",
-                    action.as_str(),
-                ]),
+                guest(&["python3", "-I", "-u", "/opt/lumi/project.py", action.into()]),
                 Duration::from_mins(3),
             );
         }
@@ -620,14 +597,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn warm_resume_requires_the_current_guest_server() {
+    fn warm_resume_requires_matching_modules_and_package_lock() {
         let guest = Path::new(env!("CARGO_MANIFEST_DIR")).join("guest");
         let current = |file: &str| fs::read(guest.join(file)).ok();
         assert!(resume_compatible(current));
-        assert!(!resume_compatible(|file| match file {
-            "serve.py" => Some(b"old HTTP-only server".to_vec()),
-            _ => current(file),
-        }));
+        for stale in [
+            "package-lock.json",
+            "network.py",
+            "publication.py",
+            "serve.py",
+        ] {
+            let old = |file: &str| {
+                if file == stale {
+                    Some(vec![])
+                } else {
+                    current(file)
+                }
+            };
+            assert!(!resume_compatible(old), "{stale}");
+        }
     }
 
     #[test]
