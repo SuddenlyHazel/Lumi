@@ -207,3 +207,62 @@ test('publish shows operator-selected ports without an extra approval step', asy
   await expect(button('Republish version 2')).toBeVisible()
   expect(actions).toHaveLength(1)
 })
+
+test('owners manage jobs and unpublish without opening the builder', async ({
+  page,
+  workspace,
+}) => {
+  const { api, button, mine, actions } = await studio(page, workspace.base, 2)
+  const changes: unknown[] = []
+  await page.route(api + '/services*', async (route) => {
+    const request = route.request()
+    if (request.method() === 'POST') changes.push(request.postDataJSON())
+    if (!request.url().includes('published=true'))
+      return route.fulfill({
+        json: { state: 'suspended', alwaysOn: false, report: null, release: null },
+      })
+    const retried = changes.length > 1
+    return route.fulfill({
+      json: {
+        state: 'active',
+        alwaysOn: changes.length > 0,
+        release: 'release',
+        report: {
+          web: true,
+          generation: 'current',
+          jobs: [
+            {
+              name: 'broker',
+              supervised: true,
+              port: 1883,
+              state: retried ? 'listening' : 'failed',
+              reason: 'exit',
+              exitCode: 23,
+              retries: retried ? 0 : 3,
+              retryIn: null,
+              events: [{ at: 123, state: 'failed' }],
+            },
+          ],
+        },
+      },
+    })
+  })
+  await button('Services').click()
+  const dialog = page.getByRole('dialog', { name: 'Services' })
+  await expect(dialog).toContainText('Sleeping')
+  await button('Published app').click()
+  await expect(dialog).toContainText('Listening on 8080')
+  await expect(dialog).toContainText('Last exit code 23')
+  await dialog.getByRole('switch').click()
+  await button('Retry').click()
+  await expect(dialog).toContainText('Listening on 1883')
+  expect(changes).toEqual([
+    { action: 'keepRunning', enabled: true, release: 'release' },
+    { action: 'retry', release: 'release', generation: 'current', name: 'broker' },
+  ])
+  await button('Unpublish').click()
+  await button('Confirm unpublish').click()
+  await expect(dialog).toBeHidden()
+  await expect(mine).toHaveCount(0)
+  expect(actions).toEqual([['unpublish', 'POST', { revision: 6, release: 'release' }]])
+})
