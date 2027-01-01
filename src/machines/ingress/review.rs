@@ -30,7 +30,7 @@ pub(in crate::machines) fn network_operators() -> HashSet<String> {
 
 impl Forwards {
     fn contains(&self, binding: Binding) -> bool {
-        self.0
+        self.entries
             .values()
             .flatten()
             .any(|f| (f.protocol, f.listen) == binding)
@@ -38,7 +38,7 @@ impl Forwards {
 
     fn with_approvals(mut self, site: &Workspace) -> Result<Self> {
         let mut bindings: HashSet<_> = self
-            .0
+            .entries
             .values()
             .flatten()
             .map(|f| (f.protocol, f.listen))
@@ -55,12 +55,16 @@ impl Forwards {
                 guest_port: Some(row.get(3)?),
                 listen: row.get::<_, String>(4)?.parse()?,
             };
+            self.check_port(forward.protocol, forward.listen)?;
             ensure!(
                 valid_address(forward.listen)
                     && bindings.insert((forward.protocol, forward.listen)),
                 "A port in LUMI_FORWARDS_FILE conflicts with an approved port request."
             );
-            self.0.entry(forward.project).or_default().push(forward);
+            self.entries
+                .entry(forward.project)
+                .or_default()
+                .push(forward);
         }
         Ok(self)
     }
@@ -143,6 +147,9 @@ impl Pool {
                     record.draft || record.published,
                     ProjectError::Conflict("This service has changed. Check the current export.")
                 );
+                self.0
+                    .forwards
+                    .check_port(record.request.protocol, listen)?;
                 ensure!(
                     valid_address(listen),
                     ProjectError::BadRequest(

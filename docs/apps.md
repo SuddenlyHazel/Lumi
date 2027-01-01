@@ -245,7 +245,7 @@ Use the environment variables that Lumi sets for each process.
 | `PORT` | `8080` | Port the server listens on |
 | `LUMI_DATA_DIR` | `/data` | Directory for records and uploads |
 
-Each app has its own hostname and uses the studio’s port. For example, Lumi forwards requests from `http://<app-id>.localhost:7842/` to port `8080` inside the VM. Select **Open app in new tab** to see your project’s address.
+Lumi forwards requests from the app’s address to port `8080` inside the VM. Local apps use `http://<app-id>.localhost:7842/` by default. [Hosted apps](hosting.md#share-lumi-over-https) use HTTPS. Use relative URLs for fetch requests and `wss:` for WebSockets on HTTPS pages. Select **Open app in new tab** to see your project’s address.
 
 - For scheduled work between visits to your draft, enable **Keep running when idle** in **App server**. A published app follows the server’s [idle timeout](hosting.md#configure-the-workspace). Jobs pause while their VM sleeps. Traffic to a [declared service can wake the VM](networking.md#wake-up-and-suspension).
 - If your server reloads code on its own, set `"hmr": true`. Changes to `lumi.json` or files that Lumi watches for background jobs can still restart the processes.

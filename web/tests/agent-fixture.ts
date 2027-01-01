@@ -85,11 +85,12 @@ type HostOptions = {
   model?: string
   executable?: string
   idleSeconds?: number
+  limit?: number
 }
 
 export async function startHost(
   dir: string,
-  { auth, model, executable = binary, idleSeconds = 0 }: HostOptions = {},
+  { auth, model, executable = binary, idleSeconds = 0, limit }: HostOptions = {},
 ) {
   if (model && !executable.includes('/debug/')) {
     throw Error('Local Responses fixtures require a debug Lumi executable')
@@ -106,6 +107,7 @@ export async function startHost(
         OPENAI_API_KEY: model ? 'lumi-test-only' : '',
         LUMI_TEST_RESPONSES_URL: model,
         LUMI_IDLE_SECONDS: String(idleSeconds),
+        LUMI_MAX_RUNNING_MACHINES: limit === undefined ? undefined : String(limit),
       },
       stdio: ['ignore', 'pipe', 'inherit'],
     },
@@ -189,9 +191,9 @@ export async function agentFixture(page: Page) {
   }
   const turn = scriptedTurns(owner, base, model)
   let shutdown: (() => Promise<void>) | undefined
-  async function restart(idleSeconds = 0) {
+  async function restart(idleSeconds = 0, limit?: number) {
     await shutdown?.()
-    shutdown = (await startHost(dir, { auth, model: model.url, idleSeconds })).shutdown
+    shutdown = (await startHost(dir, { auth, model: model.url, idleSeconds, limit })).shutdown
   }
   async function close() {
     model.close()

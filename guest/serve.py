@@ -145,7 +145,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def storage(self, kind, query):
         origin = self.headers.get("Origin")
-        if ((origin and origin != "http://" + self.headers.get("Host", ""))
+        scheme = self.headers.get("X-Forwarded-Proto", "http")
+        if (scheme not in ("http", "https")
+                or (origin and origin != scheme + "://" + self.headers.get("Host", ""))
                 or self.headers.get("Sec-Fetch-Site", "same-origin") not in ("same-origin", "none")):
             return self.send_error(403)
         test = self.headers.get("X-Lumi-Test")

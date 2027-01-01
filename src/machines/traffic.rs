@@ -219,6 +219,7 @@ mod tests {
     #[test]
     fn a_new_boot_cannot_accept_an_open_queued_before_stop() {
         let mut live = Live {
+            slot: None,
             prefs: Preferences {
                 wakeable: true,
                 ..Default::default()

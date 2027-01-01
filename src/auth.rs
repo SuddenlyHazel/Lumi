@@ -20,6 +20,8 @@ use tracing::Instrument;
 
 const SESSION: &str = "lumi-session";
 const BINDING: &str = "lumi-login";
+const HOST_SESSION: &str = "__Host-lumi-session";
+const HOST_BINDING: &str = "__Host-lumi-login";
 const LIFETIME: u64 = 12 * 3600;
 
 #[derive(Clone, Serialize)]
@@ -52,13 +54,15 @@ struct Attempt {
     binding: String,
     pending: Pending,
     expires: Instant,
-    project: Option<MachineId>,
+    project: Option<(MachineId, Option<String>)>,
 }
 
 #[derive(Default)]
 struct Sessions {
     attempts: HashMap<String, Attempt>,
     studio: HashMap<String, Session>,
+    #[cfg(feature = "microvm")]
+    links: HashMap<String, app::Link>,
     #[cfg(feature = "microvm")]
     tickets: HashMap<String, Ticket>,
     #[cfg(feature = "microvm")]
@@ -68,10 +72,28 @@ struct Sessions {
 struct Provider {
     oidc: Oidc,
     origin: String,
+    hosted: Option<Arc<crate::hosting::Hosted>>,
     sessions: Mutex<Sessions>,
 }
 
 impl Provider {
+    fn cookie_name(&self, name: &'static str) -> &'static str {
+        match (self.hosted.is_some(), name) {
+            (true, SESSION) => HOST_SESSION,
+            (true, BINDING) => HOST_BINDING,
+            _ => name,
+        }
+    }
+
+    fn set_cookie(&self, res: &mut Response, name: &'static str, value: &str, ttl: u64) {
+        let attrs = if self.hosted.is_some() {
+            "Secure; SameSite=Lax"
+        } else {
+            "SameSite=Lax"
+        };
+        set_cookie(res, self.cookie_name(name), value, ttl, attrs);
+    }
+
     fn sessions(&self) -> std::sync::MutexGuard<'_, Sessions> {
         let mut s = self.sessions.lock().expect("session lock");
         let now = Instant::now();
@@ -79,6 +101,7 @@ impl Provider {
         s.studio.retain(|_, v| v.expires > now);
         #[cfg(feature = "microvm")]
         {
+            s.links.retain(|_, v| v.expires > now);
             let Sessions {
                 studio,
                 apps,
@@ -96,7 +119,7 @@ impl Provider {
 pub struct Auth(Option<Arc<Provider>>);
 
 impl Auth {
-    pub async fn configure(site: &Workspace) -> Result<Self> {
+    pub async fn configure(site: &Workspace, config: &crate::hosting::Config) -> Result<Self> {
         let fields = [
             "LUMI_OIDC_ISSUER",
             "LUMI_OIDC_CLIENT_ID",
@@ -115,17 +138,11 @@ impl Auth {
             );
             return Ok(Self::default());
         }
-        let [issuer, client, secret_file, origin] = fields.map(|n| env::var(n).unwrap_or_default());
-        let origin = origin.trim_end_matches('/');
-        let uri: axum::http::Uri = origin
-            .parse()
-            .context("Set LUMI_PUBLIC_URL to the studio's loopback address.")?;
-        ensure!(
-            uri.port_u16().is_some_and(|port| port != 0
-                && (origin == format!("http://127.0.0.1:{port}")
-                    || origin == format!("http://localhost:{port}"))),
-            "LUMI_PUBLIC_URL must be http://127.0.0.1:port or http://localhost:port."
-        );
+        let [issuer, client, secret_file, _] = fields.map(|n| env::var(n).unwrap_or_default());
+        let origin = config
+            .origin
+            .as_deref()
+            .context("Set LUMI_PUBLIC_URL for sign-in.")?;
         let secret =
             fs::read_to_string(secret_file).context("Cannot read LUMI_OIDC_CLIENT_SECRET_FILE.")?;
         let discovery = crate::telemetry::correlate(tracing::info_span!(
@@ -147,8 +164,14 @@ impl Auth {
         Ok(Self(Some(Arc::new(Provider {
             oidc,
             origin: origin.into(),
+            hosted: config.hosted.clone(),
             sessions: Mutex::default(),
         }))))
+    }
+
+    #[cfg(feature = "microvm")]
+    pub fn hosted(&self) -> Option<&Arc<crate::hosting::Hosted>> {
+        self.0.as_ref()?.hosted.as_ref()
     }
 
     pub fn origin(&self) -> Option<&str> {
@@ -159,7 +182,7 @@ impl Auth {
         let Some(p) = &self.0 else {
             return Some(User::local());
         };
-        let key = cookie(headers, SESSION)?;
+        let key = cookie(headers, p.cookie_name(SESSION))?;
         Some(p.sessions().studio.get(key)?.user.clone())
     }
 }
@@ -229,7 +252,8 @@ pub async fn owner(
     Ok(next.run(req).await)
 }
 
-fn begin(p: &Provider, project: Option<MachineId>) -> Response {
+fn begin(p: &Provider, project: Option<(MachineId, Option<String>)>) -> Response {
+    let app_launch = project.is_some();
     let login = p.oidc.begin();
     let binding = token();
     let mut s = p.sessions();
@@ -248,9 +272,9 @@ fn begin(p: &Provider, project: Option<MachineId>) -> Response {
         },
     );
     drop(s);
-    tracing::info!(app_launch = project.is_some(), "OIDC sign-in started");
+    tracing::info!(app_launch, "OIDC sign-in started");
     let mut res = Redirect::to(&login.url).into_response();
-    set_cookie(&mut res, BINDING, &binding, 600, "SameSite=Lax");
+    p.set_cookie(&mut res, BINDING, &binding, 600);
     res
 }
 
@@ -282,7 +306,7 @@ pub async fn callback(
         tracing::warn!(reason, "OIDC sign-in failed");
         Redirect::to("/?signin=failed").into_response()
     };
-    let (Some(state), Some(binding)) = (q.state, cookie(&headers, BINDING)) else {
+    let (Some(state), Some(binding)) = (q.state, cookie(&headers, p.cookie_name(BINDING))) else {
         return fail("missing_login_context");
     };
     // Only the browser that started this attempt may consume it.
@@ -312,7 +336,7 @@ pub async fn callback(
     };
     let key = token();
     let mut s = p.sessions();
-    if let Some(old) = cookie(&headers, SESSION) {
+    if let Some(old) = cookie(&headers, p.cookie_name(SESSION)) {
         s.studio.remove(old);
     }
     s.studio.insert(
@@ -329,25 +353,31 @@ pub async fn callback(
         app_launch = attempt.project.is_some(),
         "OIDC sign-in completed"
     );
-    let target = attempt
-        .project
-        .map_or_else(|| "/".into(), |id| format!("/auth/app/{id}"));
+    let target = attempt.project.map_or_else(
+        || "/".into(),
+        |(id, link)| match link {
+            Some(key) => format!("/auth/app/{id}?link={key}"),
+            None => format!("/auth/app/{id}"),
+        },
+    );
     let mut res = Redirect::to(&target).into_response();
-    set_cookie(&mut res, BINDING, "", 0, "SameSite=Lax");
-    set_cookie(&mut res, SESSION, &key, LIFETIME, "SameSite=Lax");
+    p.set_cookie(&mut res, BINDING, "", 0);
+    p.set_cookie(&mut res, SESSION, &key, LIFETIME);
     res
 }
 
 pub async fn logout(Extension(auth): Extension<Auth>, headers: HeaderMap) -> Response {
     if let Some(p) = &auth.0
-        && let Some(key) = cookie(&headers, SESSION)
+        && let Some(key) = cookie(&headers, p.cookie_name(SESSION))
         && p.sessions().studio.remove(key).is_some()
     {
         tracing::info!("Studio session signed out");
     }
     let mut response = StatusCode::NO_CONTENT.into_response();
-    for name in [SESSION, BINDING] {
-        set_cookie(&mut response, name, "", 0, "SameSite=Lax");
+    if let Some(p) = &auth.0 {
+        for name in [SESSION, BINDING] {
+            p.set_cookie(&mut response, name, "", 0);
+        }
     }
     response
 }

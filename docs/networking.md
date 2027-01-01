@@ -10,6 +10,12 @@ A suspended VM can’t accept a connection. Lumi keeps the first point of contac
 
 [![A meter calls a monitor through a local alias. The host connects their guest bridges through two Iroh endpoints.](assets/network.svg)](assets/network.svg)
 
+## Opening an app in a browser
+
+In [hosted mode](hosting.md#share-lumi-over-https) the reverse proxy handles TLS for the studio and a wildcard app domain. Lumi checks the proxy peer, hostname, browser origin and session before opening the app’s VM. A browser following a shared link can sign in through the studio and return to the same app, path and query. A fetch request without an app session gets an authorization error.
+
+The browser uses HTTPS and secure WebSockets. Lumi connects to the guest web server over a host-managed HTTP socket. The server receives the public Host and scheme. This path is separate from Iroh service calls and [forwarded ports](#forwarded-host-ports).
+
 ## Machine identity and endpoint lifetime
 
 A [machine ID](../src/identity.rs) is the machine’s Iroh public key encoded as 52 lowercase Base32 characters. It fits in one DNS label. The draft, its publication, and each fork have distinct key pairs. Publishing an update reuses the published machine’s identity.

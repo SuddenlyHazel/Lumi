@@ -23,9 +23,10 @@ use tokio::{
 use tracing::{Instrument, Span};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Proxy {
     port: u16,
+    hosted: Option<Arc<crate::hosting::Hosted>>,
 }
 
 pub(crate) trait RuntimeLease: Send + Sync + 'static {
@@ -34,10 +35,16 @@ pub(crate) trait RuntimeLease: Send + Sync + 'static {
 
 impl Proxy {
     pub fn url(&self, id: MachineId) -> String {
+        if let Some(site) = &self.hosted {
+            return format!("https://{id}.{}/", site.apps);
+        }
         format!("http://{id}.localhost:{}/", self.port)
     }
 
     pub fn frame_src(&self) -> String {
+        if let Some(site) = &self.hosted {
+            return format!("https://*.{}", site.apps);
+        }
         format!("http://*.localhost:{}", self.port)
     }
 }
@@ -98,21 +105,27 @@ where
                     let mut stop = stop.clone();
                     async move {
                         let host = crate::http::authority(&req);
+                        let hosted = auth.hosted().cloned();
+                        if let Some(site) = &hosted
+                            && !host.as_ref().is_some_and(|h| site.accepts(&req, h.as_str()))
+                        {
+                            return StatusCode::FORBIDDEN.into_response();
+                        }
                         // SSH and VS Code may map the listener to a different
                         // browser port. This value only selects the browser origin.
                         let port = host.as_ref().and_then(|h| h.port_u16()).unwrap_or(80);
-                        if old_port.is_none()
-                            && host
-                                .as_ref()
-                                .is_some_and(|h| matches!(h.host(), "127.0.0.1" | "localhost"))
-                        {
+                        let is_studio = host.as_ref().is_some_and(|h| match &hosted {
+                            Some(site) => h.as_str() == site.studio,
+                            None => matches!(h.host(), "127.0.0.1" | "localhost"),
+                        });
+                        if old_port.is_none() && is_studio {
                             // The Vite development server only forwards /api.
                             let port = if cfg!(debug_assertions) && port == 5173 {
                                 host_port
                             } else {
                                 port
                             };
-                            req.extensions_mut().insert(Proxy { port });
+                            req.extensions_mut().insert(Proxy { port, hosted });
                             return next.run(req).await;
                         }
                         // App paths may contain private records, tokens or launch tickets.
@@ -121,7 +134,7 @@ where
                                 return StatusCode::FORBIDDEN.into_response();
                             }
                             let studio_port = if old_port.is_some() { host_port } else { port };
-                            let Some(id) = project(&req, port, studio_port) else {
+                            let Some(id) = project(&req, port, studio_port, hosted.as_deref()) else {
                                 return StatusCode::FORBIDDEN.into_response();
                             };
                             Span::current().record("project_id", tracing::field::display(id));
@@ -130,6 +143,9 @@ where
                                 Err(response) => return response,
                             };
                             req.extensions_mut().insert(access);
+                            if let Some(site) = hosted {
+                                req.extensions_mut().insert(site);
+                            }
                             let connection = stop.clone();
                             let serve = async {
                                 let target = resolve(id).await;
@@ -190,6 +206,11 @@ async fn serve_project<G: RuntimeLease>(
     target: Result<(u16, G)>,
     stop: watch::Receiver<()>,
 ) -> Response {
+    if let Err(err) = &target
+        && let Some(crate::project_error::ProjectError::Capacity) = err.downcast_ref()
+    {
+        return crate::project_error::ProjectError::Capacity.into_response();
+    }
     let Ok((upstream, guard)) = target else {
         tracing::warn!("Could not open the app runtime");
         return (
@@ -201,9 +222,19 @@ async fn serve_project<G: RuntimeLease>(
     if upstream == 0 || listeners.contains(&upstream) {
         return StatusCode::BAD_GATEWAY.into_response();
     }
+    let hosted = req
+        .extensions()
+        .get::<Arc<crate::hosting::Hosted>>()
+        .cloned();
     match forward(req, upstream, guard, stop).await {
         Ok(mut response) => {
-            protect(response.headers_mut(), id, port, studio_port);
+            protect(
+                response.headers_mut(),
+                id,
+                port,
+                studio_port,
+                hosted.as_deref(),
+            );
             response
         }
         Err(_) => {
@@ -234,7 +265,12 @@ fn studio_origins(host_port: u16) -> Vec<String> {
 }
 
 // Reject ambiguous routing and third-party writes before waking a VM.
-fn project(req: &Request, port: u16, host_port: u16) -> Option<MachineId> {
+fn project(
+    req: &Request,
+    port: u16,
+    host_port: u16,
+    hosted: Option<&crate::hosting::Hosted>,
+) -> Option<MachineId> {
     let h = req.headers();
     if h.contains_key("service-worker")
         || h.get("sec-fetch-dest")
@@ -243,6 +279,34 @@ fn project(req: &Request, port: u16, host_port: u16) -> Option<MachineId> {
         return None;
     }
     let host = h.get(header::HOST)?.to_str().ok()?;
+    if let Some(site) = hosted {
+        let id: MachineId = host
+            .strip_suffix(&format!(".{}", site.apps))?
+            .parse()
+            .ok()?;
+        let origin = format!("https://{host}");
+        let supplied = h.get(header::ORIGIN);
+        if host != format!("{id}.{}", site.apps)
+            || supplied.is_some_and(|v| *v != origin)
+            || (supplied.is_none() && (!req.method().is_safe() || websocket(h)))
+        {
+            return None;
+        }
+        if h.get("sec-fetch-site")
+            .is_some_and(|v| v != "none" && v != "same-origin")
+        {
+            let doc = h.get("sec-fetch-dest").is_some_and(|v| v == "document");
+            let iframe = h.get("sec-fetch-dest").is_some_and(|v| v == "iframe")
+                && (req.uri().path() == "/lumi/_session"
+                    || h.get(header::REFERER)
+                        .and_then(|s| s.to_str().ok())
+                        .is_some_and(|s| s.starts_with(&format!("https://{}/", site.studio))));
+            if req.method() != Method::GET || (!doc && !iframe) {
+                return None;
+            }
+        }
+        return Some(id);
+    }
     let id: MachineId = host
         .strip_suffix(&format!(".localhost:{port}"))?
         .parse()
@@ -272,10 +336,25 @@ fn project(req: &Request, port: u16, host_port: u16) -> Option<MachineId> {
     Some(id)
 }
 
-fn protect(h: &mut HeaderMap, id: MachineId, port: u16, host_port: u16) {
-    let ancestors = studio_origins(host_port).join(" ");
+fn protect(
+    h: &mut HeaderMap,
+    id: MachineId,
+    port: u16,
+    host_port: u16,
+    hosted: Option<&crate::hosting::Hosted>,
+) {
+    let (ancestors, ws) = match hosted {
+        Some(site) => (
+            format!("https://{}", site.studio),
+            format!("wss://{id}.{}", site.apps),
+        ),
+        None => (
+            studio_origins(host_port).join(" "),
+            format!("ws://{id}.localhost:{port}"),
+        ),
+    };
     let policy = format!(
-        "frame-ancestors 'self' {ancestors}; default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://{id}.localhost:{port}; object-src 'none'; base-uri 'self'; form-action 'self'"
+        "frame-ancestors 'self' {ancestors}; default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; connect-src 'self' {ws}; object-src 'none'; base-uri 'self'; form-action 'self'"
     );
     h.append(header::CONTENT_SECURITY_POLICY, policy.parse().unwrap());
     h.insert(
@@ -380,8 +459,40 @@ async fn forward<G: RuntimeLease>(
         .extensions_mut()
         .remove::<AppAccess>()
         .context("Missing project access")?;
+    let hosted = req
+        .extensions()
+        .get::<Arc<crate::hosting::Hosted>>()
+        .is_some();
     let headers = req.headers_mut();
+    // Traefik appends the socket peer. Omit ambiguous addresses rather
+    // than passing an arbitrary client-supplied chain to an application.
+    let peer = if hosted && headers.get_all("x-forwarded-for").iter().count() == 1 {
+        headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+    } else {
+        None
+    };
     strip_hop_headers(headers, upgrade);
+    let untrusted: Vec<_> = headers
+        .keys()
+        .filter(|k| {
+            let name = k.as_str().replace('_', "-");
+            name.starts_with("x-forwarded-") || name == "x-real-ip"
+        })
+        .cloned()
+        .collect();
+    for name in untrusted {
+        headers.remove(name);
+    }
+    if hosted {
+        headers.insert("x-forwarded-host", host.clone());
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        if let Some(peer) = peer {
+            headers.insert("x-forwarded-for", peer.to_string().parse()?);
+        }
+    }
     headers.insert(header::HOST, host);
     headers.remove(header::AUTHORIZATION);
     access.apply(headers);
@@ -478,6 +589,56 @@ mod tests {
     }
 
     #[test]
+    fn hosted_writes_and_upgrades_require_the_machine_origin() -> Result<()> {
+        let config = crate::hosting::Config::parse(
+            Some(7842),
+            None,
+            Some("https://studio.test".into()),
+            Some("apps.test".into()),
+            Some("127.0.0.1".into()),
+        )?;
+        let site = config.hosted.unwrap();
+        let id = MachineId::ephemeral();
+        let host = format!("{id}.apps.test");
+        let origin = format!("https://{host}");
+        let resolve = |req: &Request| project(req, 80, 80, Some(&site));
+        for method in [Method::PUT, Method::GET] {
+            let mut request = axum::http::Request::builder()
+                .method(method.clone())
+                .header(header::HOST, &host)
+                .body(Body::empty())?;
+            if method == Method::GET {
+                request
+                    .headers_mut()
+                    .insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+                request
+                    .headers_mut()
+                    .insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+            }
+            assert_eq!(resolve(&request), None);
+            for value in ["https://studio.test", "https://sibling.apps.test", "null"] {
+                request.headers_mut().insert(header::ORIGIN, value.parse()?);
+                assert_eq!(resolve(&request), None);
+            }
+            request
+                .headers_mut()
+                .insert(header::ORIGIN, origin.parse()?);
+            assert_eq!(resolve(&request), Some(id));
+            request
+                .headers_mut()
+                .insert(header::HOST, format!("another.{host}").parse()?);
+            assert_eq!(resolve(&request), None);
+        }
+        let mut headers = HeaderMap::new();
+        protect(&mut headers, id, 80, 80, Some(&site));
+        let csp = headers[header::CONTENT_SECURITY_POLICY].to_str()?;
+        assert!(csp.contains(&format!("wss://{host}")));
+        assert!(csp.contains("https://studio.test"));
+        assert!(!csp.contains("localhost"));
+        Ok(())
+    }
+
+    #[test]
     fn validate_project_origin_before_waking() {
         let id = MachineId::ephemeral();
         let port = 23380;
@@ -486,7 +647,7 @@ mod tests {
         let route = |builder: axum::http::request::Builder| {
             let request = builder.body(Body::empty()).unwrap();
             crate::http::authority(&request)?;
-            project(&request, port, 7842)
+            project(&request, port, 7842, None)
         };
         assert_eq!(route(ok(&expected)), Some(id));
         assert_eq!(
@@ -550,7 +711,7 @@ mod tests {
         let studio = Router::new().route(
             "/api/status",
             axum::routing::get(
-                |axum::Extension(Proxy { port }): axum::Extension<Proxy>| async move {
+                |axum::Extension(Proxy { port, .. }): axum::Extension<Proxy>| async move {
                     port.to_string()
                 },
             ),
@@ -798,7 +959,7 @@ mod tests {
         )
         .await?;
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let proxy = Proxy { port };
+        let proxy = Proxy { port, hosted: None };
         let host = format!("{id}.localhost:{port}");
         assert_eq!(proxy.url(id), format!("http://{host}/"));
         assert_eq!(proxy.frame_src(), format!("http://*.localhost:{port}"));

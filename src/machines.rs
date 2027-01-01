@@ -37,6 +37,7 @@ use std::{
 use tokio::sync::{Mutex, OnceCell, OwnedMutexGuard};
 use tracing::{Instrument, Span, field::Empty, info_span};
 
+mod capacity;
 mod ingress;
 mod publishing;
 mod storage;
@@ -57,6 +58,7 @@ pub struct Pool(Arc<Inner>);
 
 /// Workspace-wide resources shared by every [`Pool`].
 struct Inner {
+    capacity: Option<capacity::Capacity>,
     /// Cap concurrent relay work across all machines, including pending wakes.
     connections: Arc<tokio::sync::Semaphore>,
     /// Operator-selected ports for published services. Never supplied by a guest.
@@ -152,6 +154,7 @@ struct Running {
 
 /// Only an explicit stop revokes permission to wake after a host restart.
 enum Halt {
+    Restart,
     Suspend,
     Stop,
     Shutdown,
@@ -159,6 +162,7 @@ enum Halt {
 
 /// Mutable VM state protected by [`Unit::state`], including between boots.
 struct Live {
+    slot: Option<tokio::sync::OwnedSemaphorePermit>,
     /// Present once Lumi registers the VM. The app server can still be down.
     running: Option<Running>,
     /// Host listeners belong to the publication and survive VM suspension.
@@ -244,6 +248,7 @@ impl Unit {
             id,
             published,
             state: Arc::new(Mutex::new(Live {
+                slot: None,
                 running: None,
                 ports: Default::default(),
                 invalidated: None,
@@ -305,6 +310,7 @@ impl Edit {
         .await
         .context("Could not save a checkpoint. Lumi hasn't started editing yet.")?;
         let info: Value = serde_json::from_slice(&receipt)?;
+        crate::monitor::checkpoint(&info);
         tracing::info!(project_id = %id,
             bytes = info["sizeBytes"].as_u64(),
             reused_bytes = info["reusedBytes"].as_u64(),
@@ -324,6 +330,8 @@ impl Edit {
             .is_err()
         {
             tracing::error!(project_id = %unit.id, "Stopping the interrupted workspace failed");
+        } else {
+            live.slot.take();
         }
         live.disconnect();
     }
@@ -445,6 +453,7 @@ impl Pool {
             .and_then(|s| s.parse().ok())
             .unwrap_or(900);
         Self(Arc::new(Inner {
+            capacity: None,
             connections: Arc::new(tokio::sync::Semaphore::new(512)),
             forwards,
             network_operators: ingress::network_operators(),
@@ -509,7 +518,29 @@ impl Pool {
         if live.running.is_some() {
             return Ok(());
         }
+        self.reserve(live).await?;
+        self.ensure_open()?;
         live.begin_wake();
+        let start = Instant::now();
+        let result = self.boot(u, live, editing).await;
+        crate::monitor::wake(start.elapsed(), result.is_ok());
+        if result.is_err() {
+            // A failed prepare never launched a worker. Otherwise confirm
+            // that any partially started VM has stopped before admitting more.
+            let stopped = match self.0.root.get() {
+                None => true,
+                Some(root) => invoke(root, u.id, Operation::StopRunning, None)
+                    .await
+                    .is_ok(),
+            };
+            if stopped {
+                live.slot.take();
+            }
+        }
+        result
+    }
+
+    async fn boot(&self, u: &Unit, live: &mut Live, editing: bool) -> Result<()> {
         if u.published {
             return self.wake_release(u, live).await;
         }
@@ -566,7 +597,6 @@ impl Pool {
         let duration_ms = started.elapsed().as_millis() as u64;
         if start.is_err() {
             tracing::error!(project_id = %u.id, duration_ms, "Project VM failed to open");
-            let _ = invoke(root, u.id, Operation::Stop, None).await;
         } else {
             tracing::info!(project_id = %u.id, duration_ms, "Project VM ready");
         }
@@ -719,7 +749,9 @@ impl Pool {
             // even before the first request has populated the port cache.
             if live.running.is_some() || live.prefs.wakeable || self.has_preferences(id).await? {
                 // Keep wake permission unchanged across credential rotation.
+                self.reserve(live).await?;
                 self.retire_boot(id, live, Operation::Stop).await?;
+                live.slot.take();
                 self.persist(id, live.prefs).await?;
             }
         }
@@ -776,6 +808,7 @@ impl Pool {
                 .is_some_and(|p| p.revision == revision),
             ProjectError::Conflict("Project changed. Reopen it first.")
         );
+        let _child_slot = self.admit().await?;
         let dest = self.storage(Workspace::new_machine_id).await?;
         let input = json!({"branch":dest});
         let register = async {
@@ -786,6 +819,7 @@ impl Pool {
             struct CopyReceipt {
                 commit: String,
             }
+            crate::monitor::checkpoint(&serde_json::from_slice(&receipt)?);
             let copy: CopyReceipt = serde_json::from_slice(&receipt)?;
             self.persist(
                 dest,
@@ -936,13 +970,22 @@ impl Pool {
         let operation = match halt {
             Halt::Suspend if live.running.is_some() => Some(Operation::Pause),
             Halt::Suspend => None,
-            _ if live.running.is_some() || live.prefs.wakeable => Some(Operation::Stop),
+            _ if live.running.is_some() || live.slot.is_some() || live.prefs.wakeable => {
+                Some(Operation::Stop)
+            }
             _ => None,
         };
         if let Some(operation) = operation {
+            self.reserve(live).await?;
             self.retire_boot(u.id, live, operation).await?;
+            if matches!(halt, Halt::Suspend) {
+                crate::monitor::suspended();
+            }
+            if !matches!(halt, Halt::Restart) {
+                live.slot.take();
+            }
         }
-        if matches!(halt, Halt::Stop) {
+        if matches!(halt, Halt::Stop | Halt::Restart) {
             live.prefs.wakeable = false;
         }
         self.persist(u.id, live.prefs).await
@@ -958,11 +1001,16 @@ impl Pool {
         match action {
             "status" => (),
             "auto" | "always-on" => {
-                live.prefs.always = action == "always-on";
-                if live.prefs.always {
+                let always = action == "always-on";
+                if always {
                     self.wake(&u, &mut live, false).await?;
                 }
-                self.persist(id, live.prefs).await?;
+                let prefs = Preferences {
+                    always,
+                    ..live.prefs
+                };
+                self.persist(id, prefs).await?;
+                live.prefs = prefs;
                 u.touch();
             }
             "start" => {
@@ -976,10 +1024,10 @@ impl Pool {
                 if matches!(action, "stop" | "suspend") {
                     live.prefs.always = false;
                 }
-                let halt = if action == "suspend" {
-                    Halt::Suspend
-                } else {
-                    Halt::Stop
+                let halt = match action {
+                    "suspend" => Halt::Suspend,
+                    "stop" => Halt::Stop,
+                    _ => Halt::Restart,
                 };
                 self.stop(&u, &mut live, halt).await?;
                 if action.starts_with("network-") {
@@ -1042,6 +1090,24 @@ impl Pool {
         self.storage(|site| vm::reap(&site.root().join("machines")))
             .await?;
         let start = self.load_units().await?;
+        if let Some(capacity) = &self.0.capacity {
+            ensure!(
+                start.len() <= capacity.limit,
+                "{} always-on machines exceed LUMI_MAX_RUNNING_MACHINES={}. Raise the limit or disable always-on before lowering it.",
+                start.len(),
+                capacity.limit
+            );
+            if self.0.site.root().join("machines/d").is_dir() {
+                let id = MachineId::ephemeral();
+                invoke(self.root(id).await?, id, Operation::Reconcile, None)
+                    .await
+                    .context("Could not reconcile surviving VM workers.")?;
+            }
+            for id in &start {
+                self.reserve(&mut *self.unit(*id).await?.state.lock().await)
+                    .await?;
+            }
+        }
         self.restore_forwards().await?;
         self.load_port_policy().await?;
         self.process_port_requests().await;
@@ -1115,7 +1181,7 @@ impl Pool {
                 let _edit = u.edit.lock().await;
                 let mut live = u.state.lock().await;
                 live.ports.close().await;
-                if live.running.is_some() {
+                if live.running.is_some() || live.slot.is_some() {
                     maintain(u.id, "shutdown", pool.stop(&u, &mut live, Halt::Shutdown)).await;
                 }
             });

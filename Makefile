@@ -50,4 +50,4 @@ guest:
 	docker run --rm --network none --cap-drop ALL --shm-size=192m lumi-dev-tools:local node /opt/lumi/check.mjs
 
 test-vm: build
-	umask 077 && cd web && LUMI_KVM_TEST=1 ./node_modules/.bin/playwright test --workers=$(KVM_WORKERS) --output=../target/vm-results tests/persistent.spec.ts tests/direct.spec.ts tests/published.spec.ts tests/network.spec.ts tests/network-peers.spec.ts tests/ingress.spec.ts tests/lifecycle.spec.ts
+	umask 077 && cd web && LUMI_KVM_TEST=1 ./node_modules/.bin/playwright test --workers=$(KVM_WORKERS) --output=../target/vm-results tests/persistent.spec.ts tests/direct.spec.ts tests/published.spec.ts tests/network.spec.ts tests/network-peers.spec.ts tests/ingress.spec.ts tests/lifecycle.spec.ts tests/capacity.spec.ts

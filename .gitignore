@@ -46,3 +46,6 @@ oidc-secret
 *.swp
 *~
 .DS_Store
+
+# Completed execution plans
+/plans/executed/

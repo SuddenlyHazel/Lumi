@@ -135,9 +135,9 @@ impl Pool {
             installation: None,
         };
         let result = self.start_release(u, live, release, network).await;
-        if result.is_err() {
-            let _ = invoke(self.root(id).await?, id, Operation::Stop, None).await;
-        } else if let Some(running) = &live.running {
+        if result.is_ok()
+            && let Some(running) = &live.running
+        {
             self.listen(id, &running.link);
         }
         result
@@ -192,9 +192,13 @@ impl Pool {
         let dest = u.id;
         let mut live = u.state.lock().await;
         // An unavailable host port must not take a working release offline.
-        let reservation = self
-            .ensure_open()
-            .and_then(|()| live.ports.reserve(&forwards, id, &config));
+        let reservation = async {
+            self.ensure_open()?;
+            let ports = live.ports.reserve(&forwards, id, &config)?;
+            self.reserve(&mut live).await?;
+            Ok::<_, anyhow::Error>(ports)
+        }
+        .await;
         let ports = match reservation {
             Ok(ports) => ports,
             Err(error) => {
@@ -252,7 +256,10 @@ impl Pool {
             }
             Err(e) => {
                 live.disconnect();
-                let stopped = invoke(&edit.root, dest, Operation::Stop, None).await;
+                let stopped = invoke(&edit.root, dest, Operation::StopRunning, None).await;
+                if stopped.is_ok() && !previous.as_ref().is_some_and(|p| p.active) {
+                    live.slot.take();
+                }
                 // Delete only a newly allocated VM whose first publication failed.
                 // A failed update must retain the same disk and records.
                 if previous.is_none()
@@ -268,11 +275,14 @@ impl Pool {
                     {
                         self.discard_allocation(dest).await;
                     }
-                    self.0.units.lock().await.remove(&dest);
+                    // Keep the reservation if the worker could still be alive.
+                    if stopped.is_ok() {
+                        self.0.units.lock().await.remove(&dest);
+                    }
                 } else if previous.is_some_and(|p| p.active) {
                     // Reconcile with SQLite even if the save outcome was
                     // ambiguous or the guest was interrupted mid-install.
-                    if self.wake_release(&u, &mut live).await.is_err() {
+                    if self.wake(&u, &mut live, false).await.is_err() {
                         tracing::error!(app_id = %dest, "Could not reopen published app");
                     }
                 }
@@ -312,6 +322,8 @@ impl Pool {
             .id;
         let u = self.publication_unit(dest).await?;
         let mut live = u.state.lock().await;
+        // Revoking a link must succeed even when every slot is in use.
+        // A suspended publication keeps its checkpoint until republish.
         let publication = self
             .storage(move |site| site.unpublish(id, revision, &owner))
             .await?;
@@ -320,9 +332,10 @@ impl Pool {
         auth.revoke_app(dest);
         live.prefs.wakeable = false;
         let persisted = self.persist(dest, live.prefs).await;
-        invoke(self.root(dest).await?, dest, Operation::Stop, None)
+        invoke(self.root(dest).await?, dest, Operation::StopRunning, None)
             .await
             .context("The link is disabled, but the server could not stop. Check the Lumi logs.")?;
+        live.slot.take();
         persisted?;
         tracing::info!(app_id = %dest, "Unpublished app");
         Ok(json!(publication))

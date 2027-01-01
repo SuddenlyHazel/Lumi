@@ -64,6 +64,10 @@ To test credential injection, follow the command in [the HTTPS test](../tests/co
 
 The [sign-in tests](../web/tests/auth.spec.ts) use a [local OpenID Connect provider](../web/tests/oidc-fixture.ts) with two test accounts. Run them against the debug build. Only debug builds accept an HTTP issuer at `127.0.0.1`. Release builds require an HTTPS issuer.
 
+The [hosted sign-in test](../web/tests/hosted.spec.ts) uses OpenSSL to issue a disposable certificate, pins its public key in a temporary Chromium session and routes the studio and wildcard app hosts to a local reverse proxy. Run it with `cd web && ./node_modules/.bin/playwright test tests/hosted.spec.ts` after building the debug binary. It needs no external DNS records or identity provider.
+
+Run minimal and full builds separately. Cargo writes both binaries to the same path, and VM tests start new workers from that path throughout the run. Choose an SSD for `TMPDIR` with room for several guest disks and checkpoint copies.
+
 ## Check Rust dependencies
 
 Run `make deps` from the Lumi directory to check for security advisories and available updates. Both checks use the network and run separately from `make verify`. To run everything together, use `make verify deps`.

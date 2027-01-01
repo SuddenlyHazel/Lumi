@@ -65,6 +65,10 @@ impl Default for Node {
 }
 
 impl Node {
+    pub(crate) fn active_count(&self) -> usize {
+        self.tcp.load(Ordering::Relaxed) + self.udp.load(Ordering::Relaxed)
+    }
+
     async fn endpoint(&self, site: &Workspace, id: MachineId) -> Result<Arc<Endpoint>> {
         let mut weak = self.endpoint.lock().await;
         if let Some(endpoint) = weak.upgrade() {

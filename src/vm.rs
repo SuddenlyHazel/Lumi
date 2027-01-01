@@ -370,13 +370,25 @@ pub fn operation(id: MachineId, action: Operation) -> Result<ExitCode> {
         Operation::Fork => println!("{}", branches::fork(&rt, id, name)?),
         Operation::DiscardFork => branches::discard_fork(&rt, name)?,
         Operation::CheckRecovery => branches::check_recovery(&rt, id)?,
+        // The host holds the exclusive workspace lock. Stop detached guests
+        // from a crashed process before accounting for new boots. Sleeping
+        // guests retain their checkpoint and need no reservation.
+        Operation::Reconcile => {
+            for record in rt.list_machines()? {
+                if record.name.starts_with("lumi-") && rt.is_running(&record.name) {
+                    rt.connect_machine(&record.name)?;
+                    stop_connected(&rt, &record.name)?;
+                }
+            }
+        }
         Operation::Pause => {
             rt.connect_machine(name)?;
             rt.pause_machine(name)?;
         }
-        Operation::Stop => {
+        Operation::Stop | Operation::StopRunning => {
             if let Some(record) = rt.machine_record(name)? {
-                if record.paused_checkpoint.is_some() {
+                // Cleanup and revocation must never start a sleeping guest.
+                if action == Operation::Stop && record.paused_checkpoint.is_some() {
                     rt.resume_machine_detached(name)?;
                 }
                 if rt.is_running(name) {

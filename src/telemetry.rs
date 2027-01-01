@@ -227,6 +227,8 @@ struct RequestTrace {
 
 impl Drop for RequestTrace {
     fn drop(&mut self) {
+        #[cfg(feature = "microvm")]
+        crate::monitor::request(self.status, self.started.elapsed());
         let _entered = self.span.enter();
         let duration_ms = self.started.elapsed().as_millis() as u64;
         let outcome = self.outcome;

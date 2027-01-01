@@ -133,6 +133,7 @@ async fn queued_udp_is_bounded_and_cancelled_on_export_removal() -> Result<()> {
     )
     .await?;
     assert_eq!(drops(), 40);
+    assert_eq!(pool.sample().await.drops, 40);
     assert_eq!(unit.node.capacity.available_permits(), 64);
     assert!(!ports.listening());
     assert!(live.running.is_none());
@@ -425,4 +426,17 @@ async fn automatic_review_applies_once_and_keeps_operator_decisions() -> Result<
     assert_eq!(get("file")?.status, Status::Denied);
     assert_eq!(get("taken")?.status, Status::Approved);
     Ok(())
+}
+
+#[test]
+fn service_ports_cannot_claim_the_http_or_metrics_listener() {
+    let rules = Forwards {
+        reserved: vec![7842, 9091],
+        ..Default::default()
+    };
+    for port in [7842, 9091] {
+        let listen = SocketAddrV4::new(net::Ipv4Addr::LOCALHOST, port);
+        assert!(rules.check_port(Protocol::Tcp, listen).is_err());
+        assert!(rules.check_port(Protocol::Udp, listen).is_ok());
+    }
 }

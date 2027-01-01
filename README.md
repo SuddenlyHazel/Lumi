@@ -16,7 +16,7 @@ You need x86-64 Linux with KVM and the `lumi` executable. See [Build Lumi from s
 
 Lumi stores the workspace in `.lumi` under the current directory. Start it from the same directory to reopen your projects.
 
-**Sign-in is off by default.** Anyone who can reach the studio can open your projects, use saved connections, and make paid requests with your OpenAI key. [Set up OpenID Connect](docs/hosting.md#require-sign-in-with-openid-connect) before sharing access.
+**Sign-in is off by default.** Anyone who can reach the studio can open your projects, use saved connections, and make paid requests with your OpenAI key. To share Lumi, [serve the studio and apps over HTTPS](docs/hosting.md#share-lumi-over-https) with an OpenID Connect provider.
 
 ## Publish an app
 
