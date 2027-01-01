@@ -59,6 +59,8 @@ pub struct Pool(Arc<Inner>);
 /// Workspace-wide resources shared by every [`Pool`].
 struct Inner {
     capacity: Option<capacity::Capacity>,
+    /// Count registered boots without taking lifecycle locks during a scrape.
+    registered: Arc<AtomicUsize>,
     /// Cap concurrent relay work across all machines, including pending wakes.
     connections: Arc<tokio::sync::Semaphore>,
     /// Operator-selected ports for published services. Never supplied by a guest.
@@ -144,6 +146,8 @@ impl Default for Preferences {
 /// The host keeps these handles across app server restarts. Each VM boot
 /// gets a fresh flag so a late proxy failure only affects the original boot.
 struct Running {
+    /// Keep this boot counted until its handles drop.
+    _registration: capacity::Registration,
     /// Host loopback port forwarded to the app server on port 8080 in the VM.
     port: u16,
     /// The current guest bridge and its active service declarations.
@@ -154,7 +158,7 @@ struct Running {
 
 /// Only an explicit stop revokes permission to wake after a host restart.
 enum Halt {
-    Restart,
+    Restart { network: bool },
     Suspend,
     Stop,
     Shutdown,
@@ -162,6 +166,8 @@ enum Halt {
 
 /// Mutable VM state protected by [`Unit::state`], including between boots.
 struct Live {
+    /// Always-on drafts keep their reservation between boots, even if a
+    /// credential change, failed start or aborted edit leaves them offline.
     slot: Option<tokio::sync::OwnedSemaphorePermit>,
     /// Present once Lumi registers the VM. The app server can still be down.
     running: Option<Running>,
@@ -174,6 +180,13 @@ struct Live {
 }
 
 impl Live {
+    /// Call only once the worker has confirmed the guest is no longer running.
+    fn release_if_auto(&mut self) {
+        if !self.prefs.always {
+            self.slot.take();
+        }
+    }
+
     /// Drop the local handles. Stopping the VM itself requires a worker command.
     fn disconnect(&mut self) {
         self.running = None;
@@ -331,7 +344,7 @@ impl Edit {
         {
             tracing::error!(project_id = %unit.id, "Stopping the interrupted workspace failed");
         } else {
-            live.slot.take();
+            live.release_if_auto();
         }
         live.disconnect();
     }
@@ -354,7 +367,7 @@ fn boot_bindings(
 /// Keep this guard until the database write commits or fails. Dropping it
 /// allows the next boot to read the committed set of connection grants.
 pub struct Disconnected {
-    _projects: Vec<(OwnedMutexGuard<()>, OwnedMutexGuard<Live>)>,
+    _projects: Vec<(MachineId, OwnedMutexGuard<()>, OwnedMutexGuard<Live>)>,
 }
 
 /// Run blocking VM work under its own trace span. The worker can finish
@@ -454,6 +467,7 @@ impl Pool {
             .unwrap_or(900);
         Self(Arc::new(Inner {
             capacity: None,
+            registered: Arc::default(),
             connections: Arc::new(tokio::sync::Semaphore::new(512)),
             forwards,
             network_operators: ingress::network_operators(),
@@ -497,6 +511,7 @@ impl Pool {
             self.listen(id, &link);
         }
         live.running = Some(Running {
+            _registration: capacity::Registration::new(&self.0.registered),
             port,
             link,
             unhealthy: Arc::default(),
@@ -534,7 +549,7 @@ impl Pool {
                     .is_ok(),
             };
             if stopped {
-                live.slot.take();
+                live.release_if_auto();
             }
         }
         result
@@ -732,7 +747,7 @@ impl Pool {
         ids.sort_unstable();
         ids.dedup();
         let mut projects = Vec::with_capacity(ids.len());
-        for &id in &ids {
+        for id in ids {
             let u = self.unit(id).await?;
             let edit = u
                 .edit
@@ -742,17 +757,23 @@ impl Pool {
                     "Wait for the current edit or stop it first.",
                 ))?;
             let live = u.state.clone().lock_owned().await;
-            projects.push((edit, live));
+            projects.push((id, edit, live));
         }
-        for (id, (_, live)) in ids.into_iter().zip(&mut projects) {
-            // A detached VM can survive a Lumi host crash. Check for it
-            // even before the first request has populated the port cache.
-            if live.running.is_some() || live.prefs.wakeable || self.has_preferences(id).await? {
+        // Acquire locks in ID order, then stop running guests first. A paused
+        // VM may need one of their slots to flush its checkpoint.
+        projects.sort_unstable_by_key(|(_, _, live)| live.slot.is_none());
+        for (id, _, live) in &mut projects {
+            // A capped host reconciles detached workers at startup. Without a
+            // cap, still check for a survivor before changing credentials.
+            if live.slot.is_some()
+                || live.running.is_some()
+                || live.prefs.wakeable
+                || (self.0.capacity.is_none() && self.has_preferences(*id).await?)
+            {
                 // Keep wake permission unchanged across credential rotation.
-                self.reserve(live).await?;
-                self.retire_boot(id, live, Operation::Stop).await?;
-                live.slot.take();
-                self.persist(id, live.prefs).await?;
+                self.stop_guest(*id, live).await?;
+                live.release_if_auto();
+                self.persist(*id, live.prefs).await?;
             }
         }
         Ok(Disconnected {
@@ -934,6 +955,24 @@ impl Pool {
         result
     }
 
+    /// A full stop can briefly resume a paused VM. Acquire capacity only if
+    /// there is a checkpoint to flush.
+    async fn stop_guest(&self, id: MachineId, live: &mut Live) -> Result<()> {
+        if self.0.capacity.is_some() && live.slot.is_none() {
+            // Wake permission survives a clean shutdown or credential rotation.
+            debug_assert!(live.running.is_none());
+            let root = self.root(id).await?;
+            let paused: bool =
+                serde_json::from_slice(&invoke(root, id, Operation::StopRunning, None).await?)?;
+            if !paused {
+                live.invalidated = Some(Instant::now());
+                return Ok(());
+            }
+            self.reserve(live).await?;
+        }
+        self.retire_boot(id, live, Operation::Stop).await
+    }
+
     /// End active transfers before asking the worker to retire this boot.
     /// Suspension allows fresh opens to queue behind the worker. A stop
     /// also invalidates dials that are still waiting for the lifecycle lock.
@@ -944,7 +983,7 @@ impl Pool {
             running.link.revoke();
         }
         let result = invoke(root, id, op, None).await;
-        if op == Operation::Stop {
+        if matches!(op, Operation::Stop | Operation::StopRunning) {
             live.invalidated = Some(Instant::now());
         }
         if let Err(error) = result {
@@ -967,28 +1006,43 @@ impl Pool {
     /// Suspension and an orderly host shutdown leave active services reachable.
     /// An explicit Stop must survive a restart and refuse incoming traffic.
     async fn stop(&self, u: &Unit, live: &mut Live, halt: Halt) -> Result<()> {
-        let operation = match halt {
-            Halt::Suspend if live.running.is_some() => Some(Operation::Pause),
-            Halt::Suspend => None,
-            _ if live.running.is_some() || live.slot.is_some() || live.prefs.wakeable => {
-                Some(Operation::Stop)
-            }
-            _ => None,
-        };
-        if let Some(operation) = operation {
-            self.reserve(live).await?;
-            self.retire_boot(u.id, live, operation).await?;
-            if matches!(halt, Halt::Suspend) {
+        match halt {
+            Halt::Suspend if live.running.is_some() => {
+                self.retire_boot(u.id, live, Operation::Pause).await?;
                 crate::monitor::suspended();
             }
-            if !matches!(halt, Halt::Restart) {
-                live.slot.take();
+            Halt::Suspend if live.slot.is_some() => {
+                self.retire_boot(u.id, live, Operation::StopRunning).await?;
             }
+            Halt::Suspend => (),
+            _ if live.running.is_some() || live.slot.is_some() || live.prefs.wakeable => {
+                self.stop_guest(u.id, live).await?;
+            }
+            _ => (),
         }
-        if matches!(halt, Halt::Stop | Halt::Restart) {
-            live.prefs.wakeable = false;
+        let mut prefs = live.prefs;
+        match halt {
+            Halt::Stop => {
+                prefs.always = false;
+                prefs.wakeable = false;
+            }
+            Halt::Suspend => prefs.always = false,
+            Halt::Restart { network } => {
+                prefs.network = network;
+                prefs.wakeable = false;
+            }
+            Halt::Shutdown => (),
         }
-        self.persist(u.id, live.prefs).await
+        // Keep the reservation until the saved always-on setting is cleared.
+        if let Err(error) = self.persist(u.id, prefs).await {
+            live.release_if_auto();
+            return Err(error);
+        }
+        live.prefs = prefs;
+        if !matches!(halt, Halt::Restart { .. }) {
+            live.slot.take();
+        }
+        Ok(())
     }
 
     /// Apply a VM action from the studio's **App server** menu.
@@ -1004,6 +1058,10 @@ impl Pool {
                 let always = action == "always-on";
                 if always {
                     self.wake(&u, &mut live, false).await?;
+                } else if live.running.is_none() && live.slot.is_some() {
+                    // A failed boot may have left a detached worker behind.
+                    self.retire_boot(id, &mut live, Operation::StopRunning)
+                        .await?;
                 }
                 let prefs = Preferences {
                     always,
@@ -1011,6 +1069,9 @@ impl Pool {
                 };
                 self.persist(id, prefs).await?;
                 live.prefs = prefs;
+                if live.running.is_none() {
+                    live.release_if_auto();
+                }
                 u.touch();
             }
             "start" => {
@@ -1021,19 +1082,16 @@ impl Pool {
                 let _exclusive = u.edit.try_lock().context(ProjectError::Conflict(
                     "Wait for the current edit or stop it first.",
                 ))?;
-                if matches!(action, "stop" | "suspend") {
-                    live.prefs.always = false;
-                }
                 let halt = match action {
                     "suspend" => Halt::Suspend,
                     "stop" => Halt::Stop,
-                    _ => Halt::Restart,
+                    "network-on" => Halt::Restart { network: true },
+                    "network-off" => Halt::Restart { network: false },
+                    _ => Halt::Restart {
+                        network: live.prefs.network,
+                    },
                 };
                 self.stop(&u, &mut live, halt).await?;
-                if action.starts_with("network-") {
-                    live.prefs.network = action == "network-on";
-                    self.persist(id, live.prefs).await?;
-                }
                 if !matches!(action, "stop" | "suspend") {
                     self.wake(&u, &mut live, false).await?;
                 }

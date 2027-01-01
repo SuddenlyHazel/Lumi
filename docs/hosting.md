@@ -277,7 +277,9 @@ For a model with one price tier, omit `longContext`. Models without rates still 
 
 Each VM has 2 vCPUs and 2 GiB of guest RAM. Leave room for the host, disk cache, and bursts of work such as installing packages or compressing checkpoints. Measure the busiest mix of apps you expect to run before raising the limit.
 
-A draft and its published copy can both run. Forking needs a temporary second VM too. Opening another tab on the same machine shares its existing slot. Keep at least one slot free if you expect to fork a running draft. Lumi refuses a limit smaller than the number of saved always-on drafts.
+A draft and its published copy can both run. Forking needs a temporary second VM too. Opening another tab on the same machine shares its existing slot. Keep at least one slot free if you expect to fork a running draft.
+
+An always-on draft keeps its slot across restarts, including when you rotate a connection or a boot fails. To free the slot, open **App server** and select **Stop**. Lumi refuses a limit smaller than the number of saved always-on drafts.
 
 At capacity, Lumi can suspend the least recently used idle VM early. The eligibility threshold is the idle timeout clamped to 2–60 seconds. Edits, active connections and always-on drafts prevent automatic suspension. Setting `LUMI_IDLE_SECONDS=0` also disables early suspension.
 

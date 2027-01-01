@@ -383,15 +383,23 @@ pub fn operation(id: MachineId, action: Operation) -> Result<ExitCode> {
             rt.pause_machine(name)?;
         }
         Operation::Stop | Operation::StopRunning => {
-            if let Some(record) = rt.machine_record(name)? {
-                // Cleanup and revocation must never start a sleeping guest.
-                if action == Operation::Stop && record.paused_checkpoint.is_some() {
+            let record = rt.machine_record(name)?;
+            let paused = record
+                .as_ref()
+                .is_some_and(|r| r.paused_checkpoint.is_some());
+            if record.is_some() {
+                if action == Operation::Stop && paused {
                     rt.resume_machine_detached(name)?;
                 }
                 if rt.is_running(name) {
                     rt.connect_machine(name)?;
                     stop_connected(&rt, name)?;
                 }
+            }
+            if action == Operation::StopRunning {
+                // Report a retained checkpoint without resuming it. The pool
+                // must acquire a slot before it can flush a paused guest.
+                println!("{paused}");
             }
         }
         Operation::Agent => {
