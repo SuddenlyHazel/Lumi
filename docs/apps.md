@@ -326,6 +326,20 @@ Lumi adds the listed files and folders to the release. The published VM runs the
 - With `build`, **Undo** and **History** rebuild the selected version in the draft. Publish again to update the shared app. If an update fails to start, Lumi can reopen the previous release with its saved artifacts.
 - You can omit `build` to publish existing files from the draft, including ignored outputs. Ask Pi to regenerate these after a restore. Their contents can change between publishes of the same source version.
 
+## Test a deployment before publishing
+
+Pi can test its current edits before saving them. For a broker, try this request in chat.
+
+> Test the deployment and check that the MQTT broker starts.
+
+The test needs a [spare VM slot](hosting.md#manage-vm-capacity). If your draft and published app are both running, allow room for a third VM.
+
+1. **Lumi builds in the draft.** The build command runs with the draft’s usual permissions. It can change draft data and contact services the draft can reach. Keep side effects out of build scripts.
+2. **Lumi installs and starts the app in a fresh, offline VM.** This copy starts with empty `/data` and the default tools. It has no saved connections, private app routes, forwarded ports or access to the published VM. Setup commands that need downloads can fail here. [Bundle required files](#publish-a-compiled-app) during the build when possible.
+3. **Lumi checks startup.** It checks named background jobs and declared TCP and UDP listeners, then sends `GET /` to port `8080`. An HTTP status from 200 through 499 passes, including a redirect or a 404. Lumi doesn’t follow redirects. Test the page and any service protocols separately.
+
+Lumi discards the temporary VM after the test. The published app stays on its current release. Review the [deployment results](README.md#check-a-deployment) before deciding whether to publish.
+
 ## Keep dependencies across edits
 
 During an edit, Pi installs packages directly in the project VM. They survive restarts and carry over to forks. A published app starts in a fresh VM. **Before publishing, ask Pi to record the dependencies and setup steps in the project root.** Lumi also uses these files when you select **Undo** or restore a version from **History**.

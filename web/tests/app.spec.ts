@@ -99,6 +99,8 @@ test('MCP tools are scoped to the selected project', async ({ workspace, request
     const { tools } = await rpc('tools/list', {}, 2)
     expect(tools.map((t: { name: string }) => t.name).sort()).toEqual([
       'discover_services',
+      'get_deployment',
+      'list_deployments',
       'list_port_requests',
       'project_context',
       'request_port',
@@ -133,6 +135,14 @@ test('MCP tools are scoped to the selected project', async ({ workspace, request
     expect(local.content[0].text).toContain('signed-in workspace')
     const ports = await rpc('tools/call', { name: 'list_port_requests', arguments: {} }, 7)
     expect(JSON.parse(ports.content[0].text)).toEqual([])
+    const attempts = await rpc('tools/call', { name: 'list_deployments', arguments: {} }, 8)
+    expect(JSON.parse(attempts.content[0].text)).toEqual([])
+    const missing = await rpc(
+      'tools/call',
+      { name: 'get_deployment', arguments: { id: 'missing' } },
+      9,
+    )
+    expect(missing.isError).toBe(true)
   } finally {
     proc.stdin.end()
     await exited

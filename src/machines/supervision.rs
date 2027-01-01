@@ -1,17 +1,9 @@
 //! Owner controls resolve a publication through its draft. A status read never
 //! starts a machine, touches its idle clock, or opens a service connection.
 use super::*;
-use crate::store::publications::Publication;
 
 const CHANGED: ProjectError =
     ProjectError::Conflict("Services changed. Reopen Services to refresh.");
-
-impl Publication {
-    // A new publish can reuse both the machine ID and the draft version.
-    pub(super) fn tag(&self) -> String {
-        format!("{}-{:x}", self.id, self.published_at.to_bits())
-    }
-}
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]

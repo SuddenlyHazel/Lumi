@@ -94,6 +94,56 @@ CREATE TABLE IF NOT EXISTS publications (
     FOREIGN KEY (project, version) REFERENCES app_versions(project, version) ON DELETE CASCADE
 ) STRICT;
 
+-- A successful deployment keeps a compact record even after its diagnostics
+-- expire. The serving VM holds the Git objects, app_versions the declarations.
+CREATE TABLE IF NOT EXISTS releases (
+    id TEXT PRIMARY KEY,
+    project TEXT NOT NULL REFERENCES publications(project) ON DELETE CASCADE,
+    version INTEGER NOT NULL,
+    release_commit TEXT NOT NULL CHECK (length(release_commit) = 40 AND release_commit NOT GLOB '*[^0-9a-f]*'),
+    network INTEGER NOT NULL CHECK (network IN (0,1)),
+    published_at REAL NOT NULL,
+    FOREIGN KEY (project, version) REFERENCES app_versions(project, version) ON DELETE CASCADE
+) STRICT;
+CREATE INDEX IF NOT EXISTS releases_by_project ON releases(project);
+
+-- Attempts belong to the draft. A test may use an unsaved tree and has
+-- no publication. Start and reserve the single active slot atomically.
+CREATE TABLE IF NOT EXISTS deployments (
+    id TEXT PRIMARY KEY,
+    project TEXT NOT NULL REFERENCES drafts(id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    version INTEGER NOT NULL CHECK (version >= 0),
+    source_commit TEXT NOT NULL,
+    target TEXT,
+    kind TEXT NOT NULL CHECK (kind IN ('publish','test','rollback')),
+    started_at REAL NOT NULL DEFAULT (unixepoch('subsec')),
+    finished_at REAL,
+    status TEXT NOT NULL DEFAULT 'running' CHECK (status IN ('running','succeeded','failed','interrupted')),
+    availability TEXT NOT NULL CHECK (availability IN
+        ('unchanged','unpublished','updating','restored','unavailable','unknown','live')),
+    error TEXT,
+    release_commit TEXT,
+    CHECK ((status='running') = (finished_at IS NULL))
+) STRICT;
+CREATE INDEX IF NOT EXISTS deployments_by_project ON deployments(project);
+CREATE UNIQUE INDEX IF NOT EXISTS one_running_deployment ON deployments(project) WHERE status='running';
+
+CREATE TABLE IF NOT EXISTS deployment_stages (
+    deployment TEXT NOT NULL REFERENCES deployments(id) ON DELETE CASCADE,
+    stage TEXT NOT NULL,
+    started_at REAL NOT NULL DEFAULT (unixepoch('subsec')),
+    finished_at REAL,
+    status TEXT NOT NULL CHECK (status IN ('running','succeeded','failed','interrupted')),
+    reason TEXT,
+    exit_code INTEGER,
+    output TEXT CHECK (octet_length(output) <= 65536),
+    truncated INTEGER NOT NULL DEFAULT 0 CHECK (truncated IN (0,1)),
+    CHECK ((status='running') = (finished_at IS NULL)),
+    PRIMARY KEY (deployment,stage)
+) STRICT;
+CREATE INDEX IF NOT EXISTS stage_output_expiry ON deployment_stages(started_at) WHERE output IS NOT NULL;
+
 -- Private and published apps share a VM namespace. Reserve the serving VM's
 -- ID for its lifetime, including while the app is offline.
 CREATE TRIGGER IF NOT EXISTS reserve_publication_id BEFORE INSERT ON drafts

@@ -50,6 +50,7 @@ Run `make browsers` once to install Chromium, then run `make verify`. Choose add
 | `make test-pi` | Session recovery, chat import, and connection requests with simulated model responses |
 | `make smoke` | Project tools, Chromium, Pi, checkpoint recovery, fork isolation, publication and release restart in temporary offline VMs |
 | `make test-artifacts` | [Pi builds a Rust counter with SQLite](../web/tests/artifacts.spec.ts), publishes a binary and a folder, updates the app and republishes an older version. Requires KVM and access to Debian mirrors. |
+| `make test-deployments` | [Deployment tests](../web/tests/deployments.spec.ts) with real VMs, including failure recovery and rollback. Requires KVM. |
 | `make test-packages` | [Pi installs Lua and its development headers](../web/tests/packages.spec.ts) in a temporary draft, links a C program, publishes and checks access after disabling the network and extended privileges. Requires KVM and access to Debian mirrors. |
 | `make test-vm` | Storage, WebSockets, suspension, recovery, app identity, [TCP and UDP between VMs](../web/tests/network.spec.ts), connection access, [live edits, undo, forks](../web/tests/direct.spec.ts), and [publishing across accounts](../web/tests/published.spec.ts) without an OpenAI key |
 | `make guest` | The project toolchain image in Docker |
@@ -140,7 +141,20 @@ The [publication helper](../guest/publication.py) starts with the saved draft tr
 
 The release commit has no parents, keeping earlier draft versions private. A Git bundle carries the commit through the worker pipes to the published VM. Neither VM writes a bundle file. The helper pins the commit under `refs/lumi/releases/` on the published disk before starting the app.
 
-After startup, the [host](../src/machines/publishing.rs) records the draft version and the separate release commit ID in SQLite. On restart, the published VM checks out that commit from its own repository. If installation or the database write fails, Lumi tries to reopen the last accepted release. A rollback restores code and leaves `/data` in place. It can’t reverse writes the app already made.
+After startup, the [host](../src/machines/publishing.rs) records the draft version and the separate release commit ID in SQLite. On restart, the published VM checks out that commit from its own repository. If installation or the database write fails, Lumi tries to reopen the last accepted release. A [rollback](README.md#roll-back-a-published-app) selects a specific saved release from that repository and leaves `/data` in place.
+
+### Track a deployment
+
+The owner can inspect [deployment history](README.md#check-a-deployment) independently of release history. The [host](../src/deployments.rs) records each attempt and its stages in SQLite. A failed attempt or a test can have a full timeline without creating a release.
+
+| Owner request under `/api/projects/{id}` | Result |
+| --- | --- |
+| `POST /deployments` | Send the current draft revision and the `release` tag from `GET /publication`. Use `{"revision":3,"release":"unpublished"}` when there is no active publication. A stale tag returns HTTP 409. To roll back an active publication, also set `rollbackId` to a previous release’s `id`. HTTP 202 returns `{"id":"…"}` when the attempt starts. |
+| `GET /deployments` | List the latest 20 attempts, newest first, with stage metadata and no output. |
+| `GET /deployments/{attempt}` | Poll the returned attempt ID for stage results, retained output and the published app’s availability. |
+| `GET /releases` | List saved releases, including their release commit IDs. |
+
+Only one attempt can run per draft. The existing `POST /publish` waits for the result. When polling an asynchronous deployment, check both `status` and `availability`. A failed update can leave the previous release running. After a host restart, a deployment interrupted during the switch can have `unknown` availability.
 
 ## Trace a connection between apps
 
@@ -238,9 +252,13 @@ Lumi’s [Model Context Protocol (MCP) server](../src/mcp.rs) binds each session
 | Tool | Result |
 | --- | --- |
 | `project_context` | The selected draft’s title, brief, starter and revision |
+| `list_deployments` | Pass `{}` to list recent attempts for this draft, including tests. |
+| `get_deployment` | Pass an `id` from the list to inspect stages, timings, exit codes and recovery. Neither deployment tool returns captured output. |
 | `discover_services` | The project ID, title, service name, protocol and port of each export in the same owner’s other drafts. A declaration can exist even when the app is asleep or stopped. |
 | `request_port` | Requests a port under the [host’s port policy](hosting.md#automatically-accept-new-requests) for an export of a signed-in owner’s project. Returns the existing decision on retry. |
 | `list_port_requests` | This project’s requests, decisions, assigned addresses and whether each export matches the draft and publication. |
+
+During an edit, Pi can also call `test_deployment({})` on the [current working files](apps.md#test-a-deployment-before-publishing). Only Pi’s private channel supports that tool. A standalone MCP client can inspect deployment metadata.
 
 For example, call `request_port` with these arguments.
 

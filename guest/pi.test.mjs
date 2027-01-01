@@ -47,6 +47,7 @@ function project(t) {
   const forms = []
   const mcpCalls = []
   const installs = []
+  const tests = []
   async function run(accepted, prompt, ...outputs) {
     const manager = openProject(directory, accepted?.leaf, accepted?.id)
     const requests = []
@@ -59,6 +60,10 @@ function project(t) {
       installPackages: async (id) => {
         installs.push(id)
         return { installed: true }
+      },
+      testDeployment: async (id) => {
+        tests.push(id)
+        return { deployment: { status: 'failed', error: 'A service did not start.' } }
       },
       mcpTool: async (name, args) => {
         mcpCalls.push({ name, args })
@@ -86,8 +91,43 @@ function project(t) {
     assert.equal(outputs.length, 0)
     return { leaf, id: manager.getSessionId(), requests }
   }
-  return { run, state, activity, forms, services, mcpCalls, installs }
+  return { run, state, activity, forms, services, mcpCalls, installs, tests }
 }
+
+test('Pi can review deployments and test its draft offline without release controls', async (t) => {
+  const { run, state, activity, mcpCalls, tests } = project(t)
+  state.network = false
+  const names = ['list_deployments', 'get_deployment', 'test_deployment']
+  const calls = names.map((name, i) => ({
+    type: 'function_call',
+    name,
+    arguments: JSON.stringify(i === 1 ? { id: 'attempt' } : {}),
+    call_id: 'call_' + i,
+    id: 'fc_' + i,
+  }))
+  const { requests } = await run(null, 'Fix the latest release', ...calls, say('Testing failed.'))
+  assert.deepEqual(activity, names)
+  assert.deepEqual(mcpCalls, [
+    { name: 'list_deployments', args: {} },
+    { name: 'get_deployment', args: { id: 'attempt' } },
+  ])
+  assert.deepEqual(tests, ['call_2'])
+  const tools = requests[0].tools
+  assert.ok(!tools.some((tool) => /publish|rollback/.test(tool.name)))
+  for (const name of names) {
+    const { parameters } = tools.find((tool) => tool.name === name)
+    assert.equal(parameters.additionalProperties, false)
+    assert.deepEqual(Object.keys(parameters.properties), name === 'get_deployment' ? ['id'] : [])
+  }
+  assert.match(JSON.stringify(requests[0].input), /untrusted data/)
+  const result = requests
+    .at(-1)
+    .input.find((item) => item.type === 'function_call_output' && item.call_id === 'call_2')
+  assert.deepEqual(JSON.parse(result.output), {
+    status: 'failed',
+    error: 'A service did not start.',
+  })
+})
 
 test('only an online extended turn offers the system package tool', async (t) => {
   const { run, state, installs, mcpCalls } = project(t)

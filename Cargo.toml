@@ -57,6 +57,7 @@ opentelemetry_sdk = { version = "0.33", default-features = false, features = ["t
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client", "reqwest-rustls"] }
 
 # Application data, sessions and model gateway
+regex = "1"
 rusqlite = { version = "0.41", features = ["bundled", "serde_json"] }
 rusqlite-from-row = "0.2.5"
 derive_more = { version = "2", default-features = false, features = ["add_assign"] }

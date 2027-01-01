@@ -115,27 +115,41 @@ pub struct Gateway {
     client: Client,
     key: SecretString,
     meter: Meter,
-    installs: InstallCalls,
+    calls: HostCalls,
+}
+
+enum HostCall {
+    Install(crate::vm::Packages),
+    TestDeployment,
 }
 
 /// Bind the privileged action to the provider's final tool arguments. The
 /// guest can redeem a call once, only in this turn and before the next request.
 #[derive(Default)]
-struct InstallCalls(HashMap<String, crate::vm::Packages>);
+struct HostCalls(HashMap<String, HostCall>);
 
-impl InstallCalls {
+impl HostCalls {
     fn observe(&mut self, event: &Value) {
         let item = &event["item"];
         if event["type"] == "response.output_item.done"
             && item["type"] == "function_call"
-            && item["name"] == "install_packages"
             && let Some(id) = item["call_id"].as_str()
             && (1..=256).contains(&id.len())
             && let Some(raw) = item["arguments"].as_str()
             && raw.len() <= 4096
-            && let Ok(packages) = serde_json::from_str(raw)
         {
-            self.0.insert(id.to_owned(), packages);
+            let call = match item["name"].as_str() {
+                Some("install_packages") => serde_json::from_str(raw).ok().map(HostCall::Install),
+                Some("test_deployment")
+                    if serde_json::from_str::<Value>(raw).is_ok_and(|args| args == json!({})) =>
+                {
+                    Some(HostCall::TestDeployment)
+                }
+                _ => None,
+            };
+            if let Some(call) = call {
+                self.0.insert(id.to_owned(), call);
+            }
         }
     }
 }
@@ -162,7 +176,14 @@ impl Drop for RequestLog {
 
 impl Gateway {
     pub fn take_install(&mut self, id: &str) -> Option<crate::vm::Packages> {
-        self.installs.0.remove(id)
+        match self.calls.0.remove(id) {
+            Some(HostCall::Install(packages)) => Some(packages),
+            _ => None,
+        }
+    }
+
+    pub fn take_test_deployment(&mut self, id: &str) -> bool {
+        matches!(self.calls.0.remove(id), Some(HostCall::TestDeployment))
     }
 
     fn endpoint(&self) -> Result<reqwest::Url> {
@@ -183,7 +204,7 @@ impl Gateway {
     pub fn new(site: Workspace, user_id: String, project: MachineId) -> Result<Self> {
         Ok(Self {
             meter: Meter::new(site, user_id, project),
-            installs: InstallCalls::default(),
+            calls: HostCalls::default(),
             key: credential().context("Add an OpenAI key on this server to start building.")?,
             client: Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
@@ -206,7 +227,7 @@ impl Gateway {
         id: &Value,
         request_index: u64,
     ) -> Result<Value> {
-        self.installs.0.clear();
+        self.calls.0.clear();
         let mut log = RequestLog {
             started: Instant::now(),
             outcome: "cancelled",
@@ -268,7 +289,7 @@ impl Gateway {
     ) -> Result<Value> {
         let mut request = self.meter.begin(model).await;
         let mut decoder = Decoder::default();
-        let mut installs = InstallCalls::default();
+        let mut calls = HostCalls::default();
         loop {
             let bytes = match response.chunk().await {
                 Ok(Some(bytes)) => bytes,
@@ -303,7 +324,7 @@ impl Gateway {
                     log.outcome = outcome;
                     anyhow::anyhow!("OpenAI stopped before finishing the response.")
                 })?;
-                installs.observe(&event);
+                calls.observe(&event);
                 crate::agent::send(
                     io,
                     json!({"jsonrpc":"2.0","method":"_lumi/event",
@@ -312,7 +333,7 @@ impl Gateway {
                 .await
                 .inspect_err(|_| log.outcome = "relay_failed")?;
                 if done {
-                    self.installs = installs;
+                    self.calls = calls;
                     log.outcome = "completed";
                     return Ok(json!({"status":200}));
                 }
@@ -332,7 +353,7 @@ mod tests {
                 client: Client::new(),
                 key: SecretString::from("lumi-test-only"),
                 meter: Meter::new(site, "private-user".into(), MachineId::ephemeral()),
-                installs: InstallCalls::default(),
+                calls: HostCalls::default(),
             }
         }
     }
@@ -368,7 +389,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_a_completed_model_call_authorizes_one_install() -> Result<()> {
+    async fn only_a_completed_model_call_authorizes_one_host_action() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut gateway = Gateway::fixture(Workspace::open(dir.path())?);
         let args = json!({"packages":["lua5.4","liblua5.4-dev"]});
@@ -379,6 +400,15 @@ mod tests {
         };
         let done = "response.output_item.done";
         let mut body = event(done, "install_packages", "ok", &args);
+        body += &event(done, "test_deployment", "check", &json!({}));
+        body += &event(
+            done,
+            "test_deployment",
+            "override",
+            &json!({"network": true}),
+        );
+        body += &event(done, "test_deployment", "test-as-install", &json!({}));
+        body += &event(done, "install_packages", "install-as-test", &args);
         body += &event(done, "bash", "wrong", &args);
         body += &event(
             "response.output_item.added",
@@ -412,6 +442,11 @@ mod tests {
             for rejected in ["unknown", "wrong", "partial", "options"] {
                 assert!(gateway.take_install(rejected).is_none());
             }
+            assert!(gateway.take_install("test-as-install").is_none());
+            assert!(!gateway.take_test_deployment("install-as-test"));
+            assert!(!gateway.take_test_deployment("override"));
+            assert_eq!(gateway.take_test_deployment("check"), completed);
+            assert!(!gateway.take_test_deployment("check"));
             let packages = gateway.take_install("ok");
             assert_eq!(packages.is_some(), completed);
             if let Some(packages) = packages {

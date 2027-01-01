@@ -58,7 +58,7 @@ credentials.json
 """
 
 
-def git(*args, data=None):
+def git(*args, data=None, env=None):
     result = subprocess.run(
         [
             "git",
@@ -74,7 +74,7 @@ def git(*args, data=None):
             *args,
         ],
         stdin=subprocess.DEVNULL if data is None else None, input=data,
-        capture_output=True,
+        capture_output=True, env=env,
         timeout=45,
         check=True,
     )
@@ -188,7 +188,9 @@ def initialize(state):
 
 
 class LaunchError(RuntimeError):
-    pass
+    def __init__(self, message="", returncode=None):
+        super().__init__(message)
+        self.returncode = returncode
 
 
 def refresh(action="refresh"):
@@ -202,17 +204,19 @@ def refresh(action="refresh"):
             check=True,
         )
     except (OSError, subprocess.SubprocessError) as error:
-        raise LaunchError("App did not start. Check /data/lumi-server.log.") from error
+        raise LaunchError("App did not start. Check /data/lumi-server.log.",
+                          getattr(error, "returncode", None)) from error
 
 
 @contextmanager
-def workspace():
+def workspace(*, lock=True):
     ROOT.mkdir(mode=0o700, exist_ok=True)
     os.chdir(ROOT)
     # A canceled ACP process may still be restoring its checkpoint.
     fd = os.open(ROOT, os.O_DIRECTORY)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        if lock:
+            fcntl.flock(fd, fcntl.LOCK_EX)
         yield
     finally:
         os.close(fd)
@@ -425,8 +429,9 @@ def dependencies(base, head, *, publishing=False):
                 with subprocess.Popen(step, start_new_session=True, stdin=subprocess.DEVNULL,
                                       stdout=log, stderr=log) as proc:
                     try:
-                        if proc.wait(timeout=max(0, deadline - time.monotonic())):
-                            raise LaunchError("Dependencies did not install. Check /data/lumi-server.log.")
+                        if code := proc.wait(timeout=max(0, deadline - time.monotonic())):
+                            raise LaunchError("Dependencies did not install. Check /data/lumi-server.log.",
+                                              code)
                     except subprocess.TimeoutExpired:
                         with suppress(ProcessLookupError):
                             os.killpg(proc.pid, signal.SIGKILL)
@@ -494,7 +499,9 @@ def operation(action, state):
             refresh()
         return {}
     if action in ("sync", "restore", "export", "release"):
-        with workspace():
+        # Pi holds this lock throughout its turn, including a nested test.
+        # Only the read-only export with a separate Git index can share it.
+        with workspace(lock=not (action == "export" and state.get("test") is True)):
             if action in ("export", "release"):
                 import publication
                 return publication.operation(action, state)
@@ -508,8 +515,15 @@ if __name__ == "__main__":
     # Isolated Python omits sibling modules. Only add the installed helpers.
     sys.path.insert(0, str(TOOLS_DIR))
     sys.modules["project"] = sys.modules[__name__]
+    state = json.loads(input())
     try:
-        print(json.dumps(operation(sys.argv[1], json.loads(input())), ensure_ascii=False))
+        print(json.dumps(operation(sys.argv[1], state), ensure_ascii=False))
     except MissingSource as error:
-        print(str(error), file=sys.stderr)
+        if not state.get("deployment"):
+            print(str(error), file=sys.stderr)
         sys.exit(66)
+    except Exception:
+        # Deployment diagnostics travel only in bounded, private stage events.
+        if state.get("deployment"):
+            sys.exit(1)
+        raise

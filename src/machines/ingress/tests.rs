@@ -223,7 +223,24 @@ async fn startup_only_restores_active_publications_and_leaves_them_asleep() -> R
     }
     assert!(net::UdpSocket::bind(addr).is_err());
     host.shutdown().await;
+    let saved = site.releases(owner)?[0]["id"].as_str().unwrap().to_owned();
+    site.save_publication(
+        owner,
+        project.revision,
+        "alice",
+        vm,
+        2,
+        &"c".repeat(40),
+        false,
+    )?;
+    let preview = start()?;
+    assert_eq!(preview.preview_forwards(owner, None).await?, json!([]));
+    assert_eq!(
+        preview.preview_forwards(owner, Some(saved.clone())).await?,
+        json!([mapping(owner, &addr.to_string(), Protocol::Udp)])
+    );
     site.unpublish(owner, project.revision, "alice")?;
+    assert!(preview.preview_forwards(owner, Some(saved)).await.is_err());
     let offline = start()?;
     offline.restore_forwards().await?;
     assert!(offline.0.units.lock().await.is_empty());
@@ -496,7 +513,7 @@ async fn a_saved_approval_on_a_newly_reserved_port_can_be_reassigned_after_resta
         .insert("admin".into());
     pool.restore_forwards().await?;
     assert_eq!(
-        pool.preview_forwards(id).await?,
+        pool.preview_forwards(id, None).await?,
         json!([mapping(id, addr, Protocol::Udp)])
     );
     let (_, records) = pool.requests("alice".into()).await?;
@@ -519,7 +536,11 @@ async fn a_saved_approval_on_a_newly_reserved_port_can_be_reassigned_after_resta
     pool.review_port("admin", blocked.id, reassign("127.0.0.1:19001".parse()?))
         .await?;
     assert_eq!(
-        pool.preview_forwards(id).await?.as_array().unwrap().len(),
+        pool.preview_forwards(id, None)
+            .await?
+            .as_array()
+            .unwrap()
+            .len(),
         2
     );
     let (_, reassigned) = pool.requests("alice".into()).await?;

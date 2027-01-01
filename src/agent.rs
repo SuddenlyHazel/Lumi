@@ -180,8 +180,8 @@ async fn turn(
         mcp: BufReader::new(mcp::channel(site.clone(), id, Some(staged.clone()))),
         tx,
         gateway: &mut gateway,
-        installer: edit.can_install_packages().then_some(&edit),
-        installing: None,
+        workspace: Some((&edit, &pool)),
+        pending: None,
     };
     let metadata = json!({"model":crate::gateway::model(),"history":app.history,
         "revision":project.revision,"version":app.version,"commit":app.commit,"turns":turns,
@@ -341,6 +341,8 @@ impl Candidate {
 enum Relay {
     #[serde(rename = "_lumi/install_packages")]
     InstallPackages { id: Value, params: String },
+    #[serde(rename = "_lumi/test_deployment")]
+    TestDeployment { id: Value, params: String },
     #[serde(rename = "_lumi/mcp")]
     Mcp { id: Value, params: Value },
     #[serde(rename = "_lumi/respond")]
@@ -355,8 +357,8 @@ struct Session<'a> {
     mcp: BufReader<tokio::io::DuplexStream>,
     tx: &'a Events,
     gateway: &'a mut Gateway,
-    installer: Option<&'a Edit>,
-    installing: Option<BoxFuture<'a, Result<(), ProjectError>>>,
+    workspace: Option<(&'a Edit, &'a Pool)>,
+    pending: Option<BoxFuture<'a, Result<Value, ProjectError>>>,
 }
 
 async fn read(io: &mut (impl AsyncBufRead + Unpin)) -> Result<Value> {
@@ -386,29 +388,53 @@ pub(crate) async fn send(io: &mut (impl AsyncWrite + Unpin), value: Value) -> Re
     Ok(())
 }
 
-impl Session<'_> {
+impl<'a> Session<'a> {
+    // Keep ownership here so close() can finish the host operation if the
+    // browser leaves or the model turn times out during this await.
+    async fn work(
+        &mut self,
+        task: impl Future<Output = Result<Value, ProjectError>> + Send + 'a,
+    ) -> Value {
+        let result = self.pending.insert(Box::pin(task)).await;
+        self.pending = None;
+        result.unwrap_or_else(|error| json!({"error":error.to_string()}))
+    }
+
     async fn install_packages(&mut self, call: &str) -> Value {
-        let Some(edit) = self.installer else {
+        let Some((edit, _)) = self
+            .workspace
+            .filter(|(edit, _)| edit.can_install_packages())
+        else {
             return json!({"error":"System packages are unavailable for this draft."});
         };
         let Some(packages) = self.gateway.take_install(call) else {
             return json!({"error":"Use 1–16 distinct, exact Debian package names in a fresh install_packages call."});
         };
-        let pending = self
-            .installing
-            .insert(Box::pin(edit.install_packages(packages)));
-        let result = pending.await;
-        self.installing = None;
-        match result {
-            Ok(()) => json!({"installed":true}),
-            Err(error) => json!({"error":error.to_string()}),
+        self.work(async move {
+            edit.install_packages(packages).await?;
+            Ok(json!({"installed":true}))
+        })
+        .await
+    }
+
+    async fn test_deployment(&mut self, call: &str) -> Value {
+        if !self.gateway.take_test_deployment(call) {
+            return json!({"error":"Use a fresh test_deployment call with no arguments."});
         }
+        let Some((edit, pool)) = self.workspace else {
+            return json!({"error":"Deployment tests are unavailable for this draft."});
+        };
+        self.work(async move {
+            let result = edit.test_deployment(pool).await?;
+            Ok(json!({"deployment":result}))
+        })
+        .await
     }
 
     async fn close(mut self, child: &mut Child, commit: bool) -> Result<()> {
         // A browser disconnect cancels run(). Keep the edit lease until
         // the bounded worker finishes, before rollback or another edit.
-        if let Some(pending) = self.installing.take() {
+        if let Some(pending) = self.pending.take() {
             let _ = pending.await;
         }
         timeout(Duration::from_mins(2), async {
@@ -514,6 +540,10 @@ impl Session<'_> {
                     progress.stage = "packages";
                     (id, self.install_packages(&params).await)
                 }
+                Relay::TestDeployment { id, params } => {
+                    progress.stage = "test_deployment";
+                    (id, self.test_deployment(&params).await)
+                }
                 Relay::Mcp { id, params } => {
                     progress.stage = "mcp";
                     let expects_reply = params.get("id").is_some();
@@ -557,6 +587,58 @@ mod tests {
     use super::*;
     use crate::store::{Brief, Starter};
 
+    fn relay<'a>(
+        dir: &std::path::Path,
+        tx: &'a Events,
+        gateway: &'a mut Gateway,
+        script: &str,
+    ) -> Result<(Child, Session<'a>)> {
+        let mut child = Command::new("sh")
+            .args(["-ec", script])
+            .current_dir(dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let session = Session {
+            incoming: BufReader::new(child.stdout.take().unwrap()),
+            outgoing: child.stdin.take().unwrap(),
+            mcp: BufReader::new(tokio::io::duplex(64).0),
+            tx,
+            gateway,
+            workspace: None,
+            pending: None,
+        };
+        Ok((child, session))
+    }
+
+    #[tokio::test]
+    async fn cancelled_turn_finishes_host_work_before_guest_rollback() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut gateway = Gateway::fixture(Workspace::open(dir.path())?);
+        let (tx, _rx) = mpsc::channel(4);
+        // EOF asks the guest to roll back the draft. By then the worker must
+        // have finished using its files and disposed of the temporary VM.
+        let (mut child, mut session) = relay(
+            dir.path(),
+            &tx,
+            &mut gateway,
+            "if read -r unexpected; then exit 1; fi; test -f cleaned",
+        )?;
+        let marker = dir.path().join("cleaned");
+        tokio::select! {
+            biased;
+            _ = session.work(async move {
+                tokio::task::yield_now().await;
+                std::fs::write(marker, "").unwrap();
+                Ok(Value::Null)
+            }) => panic!("worker should still be running"),
+            _ = std::future::ready(()) => {}
+        }
+        assert!(session.pending.is_some());
+        timeout(Duration::from_secs(5), session.close(&mut child, false)).await?
+    }
+
     #[tokio::test]
     async fn malformed_model_call_ends_the_relay_without_committing() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -564,10 +646,11 @@ mod tests {
         let (tx, _rx) = mpsc::channel(4);
         // The guest expects EOF on rejection. An acknowledgement, another
         // request or a killed relay would cause the close assertion to fail.
-        let mut child = Command::new("sh")
-            .args([
-                "-ec",
-                r#"
+        let (mut child, mut session) = relay(
+            dir.path(),
+            &tx,
+            &mut gateway,
+            r#"
                 read -r init
                 echo '{"id":1,"result":{"protocolVersion":1}}'
                 read -r open
@@ -576,23 +659,13 @@ mod tests {
                 echo '{"id":"ungranted","method":"_lumi/install_packages","params":"call_1"}'
                 read -r refused
                 echo "$refused" | grep -q 'System packages are unavailable'
+                echo '{"id":"ungranted","method":"_lumi/test_deployment","params":"call_2"}'
+                read -r refused
+                echo "$refused" | grep -q 'fresh test_deployment call'
                 echo '{"id":"bad","method":"_lumi/respond","params":[]}'
                 if read -r unexpected; then exit 1; fi
             "#,
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
-        let mut session = Session {
-            incoming: BufReader::new(child.stdout.take().unwrap()),
-            outgoing: child.stdin.take().unwrap(),
-            mcp: BufReader::new(tokio::io::duplex(64).0),
-            tx: &tx,
-            gateway: &mut gateway,
-            installer: None,
-            installing: None,
-        };
+        )?;
         let mut progress = Progress::default();
         timeout(Duration::from_secs(5), async {
             let result = session

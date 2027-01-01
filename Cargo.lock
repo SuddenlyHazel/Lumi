@@ -3014,6 +3014,7 @@ dependencies = [
  "opentelemetry_sdk",
  "prometheus",
  "prost",
+ "regex",
  "reqwest 0.13.6",
  "rmcp",
  "rune-sse",

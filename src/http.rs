@@ -219,22 +219,29 @@ mod projects {
             .map_err(|_| ProjectError::Internal)
     }
 
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct ForwardPreview {
+        rollback_id: Option<String>,
+    }
+
     pub async fn forwards(
         Extension(pool): Extension<Pool>,
         Extension(auth): Extension<Auth>,
         Path(id): Path<MachineId>,
+        axum::extract::Query(target): axum::extract::Query<ForwardPreview>,
     ) -> ProjectResult {
         signed_in(&auth)?;
-        Ok(Json(pool.preview_forwards(id).await?))
+        Ok(Json(pool.preview_forwards(id, target.rollback_id).await?))
     }
 
     pub async fn publication(
         State(site): State<Workspace>,
         Extension(auth): Extension<Auth>,
         Path(id): Path<MachineId>,
-    ) -> ProjectResult<Option<Publication>> {
+    ) -> ProjectResult<Option<Value>> {
         signed_in(&auth)?;
-        database(move || site.publication(id))
+        database(move || Ok(site.publication(id)?.as_ref().map(Publication::studio)))
             .await
             .map_err(|_| ProjectError::Internal)
     }
@@ -247,7 +254,80 @@ mod projects {
         Json(input): Json<Revision>,
     ) -> ProjectResult {
         signed_in(&auth)?;
-        change(async move { pool.publish(id, input.revision, user.id).await }).await
+        change(async move {
+            let (_, task) = pool
+                .start_deployment(id, input.revision, user.id, None, None)
+                .await?;
+            task.await?
+        })
+        .await
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct Deploy {
+        revision: i64,
+        release: Option<String>,
+        rollback_id: Option<String>,
+    }
+
+    pub async fn deploy(
+        Extension(pool): Extension<Pool>,
+        Extension(auth): Extension<Auth>,
+        Extension(user): Extension<User>,
+        Path(id): Path<MachineId>,
+        Json(input): Json<Deploy>,
+    ) -> Result<(StatusCode, Json<Value>), ProjectError> {
+        signed_in(&auth)?;
+        let accepted = change(async move {
+            let (attempt, _) = pool
+                .start_deployment(
+                    id,
+                    input.revision,
+                    user.id,
+                    input.rollback_id,
+                    Some(input.release.unwrap_or_else(|| "unpublished".into())),
+                )
+                .await?;
+            Ok(json!({"id":attempt}))
+        })
+        .await?;
+        Ok((StatusCode::ACCEPTED, accepted))
+    }
+
+    pub async fn deployments(
+        State(site): State<Workspace>,
+        Extension(auth): Extension<Auth>,
+        Path(id): Path<MachineId>,
+    ) -> ProjectResult<Vec<Value>> {
+        signed_in(&auth)?;
+        database(move || site.deployments(id))
+            .await
+            .map_err(|_| ProjectError::Internal)
+    }
+
+    pub async fn deployment(
+        State(site): State<Workspace>,
+        Extension(auth): Extension<Auth>,
+        Path((id, attempt)): Path<(MachineId, String)>,
+    ) -> ProjectResult {
+        signed_in(&auth)?;
+        let Json(item) = database(move || site.deployment(id, &attempt, true))
+            .await
+            .map_err(|_| ProjectError::Internal)?;
+        item.map(Json)
+            .ok_or(ProjectError::NotFound("Deployment unavailable."))
+    }
+
+    pub async fn releases(
+        State(site): State<Workspace>,
+        Extension(auth): Extension<Auth>,
+        Path(id): Path<MachineId>,
+    ) -> ProjectResult<Vec<Value>> {
+        signed_in(&auth)?;
+        database(move || site.releases(id))
+            .await
+            .map_err(|_| ProjectError::Internal)
     }
 
     #[derive(Deserialize)]
@@ -595,6 +675,12 @@ fn router(site: Workspace, auth: Auth) -> Router {
             get(projects::services).post(projects::service_action),
         )
         .route("/publication", get(projects::publication))
+        .route(
+            "/deployments",
+            get(projects::deployments).post(projects::deploy),
+        )
+        .route("/deployments/{attempt}", get(projects::deployment))
+        .route("/releases", get(projects::releases))
         .route("/publish", post(projects::publish))
         .route("/unpublish", post(projects::unpublish))
         .route("/runtime", get(projects::runtime).post(projects::command))
@@ -772,6 +858,10 @@ mod tests {
             ("GET", "/api/published".to_owned()),
             ("GET", format!("{path}/forwards")),
             ("GET", format!("{path}/publication")),
+            ("GET", format!("{path}/deployments")),
+            ("GET", format!("{path}/deployments/example")),
+            ("GET", format!("{path}/releases")),
+            ("POST", format!("{path}/deployments")),
             ("POST", format!("{path}/publish")),
             ("POST", format!("{path}/unpublish")),
         ] {
