@@ -77,9 +77,13 @@ impl Forwards {
         Ok(forwards)
     }
 
+    fn is_reserved(&self, protocol: Protocol, address: SocketAddrV4) -> bool {
+        protocol == Protocol::Tcp && self.reserved.contains(&address.port())
+    }
+
     fn check_port(&self, protocol: Protocol, address: SocketAddrV4) -> Result<()> {
         ensure!(
-            protocol != Protocol::Tcp || !self.reserved.contains(&address.port()),
+            !self.is_reserved(protocol, address),
             ProjectError::Conflict("Lumi uses this TCP port. Choose another host port.")
         );
         Ok(())

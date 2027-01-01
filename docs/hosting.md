@@ -204,6 +204,8 @@ For LAN or VPN clients, bind the service to `0.0.0.0` inside the VM. Choose the 
 
 Approval covers one project, service name, protocol and guest port. Changing any of them requires a separate approval. Unpublishing or publishing a version without that exact export closes the listener. Publishing a matching version opens it again unless you revoked approval.
 
+If you move the studio or monitoring listener to a TCP port that an operator already approved, Lumi starts with that forwarding rule **Blocked**. In **Network**, revoke the approval and choose another host port. A UDP service can still use the same port number.
+
 ### Automatically accept new requests
 
 Lumi starts in **Manual review** mode. To let all signed-in app authors request ports without waiting for individual approvals, sign in as a [network operator](#review-requests-in-network). Open **Network → Port policy**, choose **Auto accept**, enter a host IPv4 address and select **Save policy**.

@@ -55,7 +55,11 @@ impl Forwards {
                 guest_port: Some(row.get(3)?),
                 listen: row.get::<_, String>(4)?.parse()?,
             };
-            self.check_port(forward.protocol, forward.listen)?;
+            // A listener may have moved since approval. Leave the decision in
+            // SQLite so an operator can revoke it from the running studio.
+            if self.is_reserved(forward.protocol, forward.listen) {
+                continue;
+            }
             ensure!(
                 valid_address(forward.listen)
                     && bindings.insert((forward.protocol, forward.listen)),
@@ -82,7 +86,12 @@ impl Pool {
             .storage(move |site| site.port_requests(None, (!operator).then_some(user.as_str())))
             .await?;
         for r in &mut records {
-            if let (true, Some(vm), Some(address)) = (r.published, r.vm, r.listen) {
+            let Some(address) = r.listen else { continue };
+            if self.0.forwards.is_reserved(r.request.protocol, address) {
+                r.reserved = true;
+                continue;
+            }
+            if let (true, Some(vm)) = (r.published, r.vm) {
                 let unit = self.0.units.lock().await.get(&vm).cloned();
                 if let Some(unit) = unit {
                     r.listening = unit

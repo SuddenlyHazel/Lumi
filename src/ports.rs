@@ -159,6 +159,8 @@ pub(crate) struct Record {
     #[cfg(feature = "microvm")]
     pub vm: Option<MachineId>,
     pub listening: bool,
+    /// The host now reserves the approved TCP port for a Lumi listener.
+    pub reserved: bool,
 }
 
 impl Record {
@@ -234,6 +236,7 @@ impl Workspace {
                 #[cfg(feature = "microvm")]
                 vm: row.get(12)?,
                 listening: false,
+                reserved: false,
                 request,
             });
         }

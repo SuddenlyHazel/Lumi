@@ -89,6 +89,7 @@ export type PortRecord = PortRequest & {
   draft: boolean
   published: boolean
   listening: boolean
+  reserved: boolean
 }
 export type PortDecision =
   | { action: 'approve'; listen: string; expected: Exclude<PortRecord['status'], 'approved'> }
