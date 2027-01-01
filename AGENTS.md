@@ -8,6 +8,65 @@ A self-hostable app builder for anyone who has a server. This could be a familiy
 
 Lumi 0.1.0 has only development projects. When the project format changes, update the fixtures with it and skip migrations for earlier development builds. Keep recovery for interrupted edits. Ask before deleting local data unless the user has already authorized a reset.
 
+## Git workflow
+
+### Branches
+
+- Never commit directly to `main`.
+- Start new work on a branch from an up-to-date `main`. Reuse the current branch for related work. Create a separate branch for unrelated work.
+- Use a prefix from the table below followed by a short, lowercase, hyphen-separated name, such as `fix/streaming-responses`.
+
+| Prefix | Purpose |
+| --- | --- |
+| `feat/` | New functionality |
+| `fix/` | Bug fixes |
+| `refactor/` | Internal restructuring |
+| `cleanup/` | Simplification and dependency cleanup |
+| `docs/` | Documentation and diagrams |
+| `chore/` | Tooling, maintenance and infrastructure |
+| `test/` | Test coverage |
+
+### Commits
+
+- Commit completed, independently meaningful changes locally as you work. No additional permission is needed for local commits.
+- Separate unrelated changes. Include relevant tests, documentation and lockfile updates with the implementation.
+- Run the relevant checks and review the staged diff before each commit.
+- Keep unrelated user changes, generated artifacts and secrets out of commits.
+- Avoid temporary, checkpoint and work-in-progress commits.
+
+### Commit messages
+
+Follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/). The scope and body are optional.
+
+```text
+<type>(<scope>): <description>
+
+<body explaining why>
+```
+
+- Use the imperative mood and describe the specific change. Avoid vague subjects like `fix bugs` or `update files`.
+- Keep the entire subject under 72 characters. Start the description with a lowercase letter unless it begins with a proper noun. Omit trailing punctuation.
+- Use the body to explain motivation and significant trade-offs when useful.
+
+```text
+fix(gateway): preserve responses split across stream boundaries
+refactor(auth): replace manual cookie parsing with the cookie crate
+refactor(storage): derive SQLite row mappings
+docs: diagram the VM lifecycle and recovery paths
+docs(apps): document runtime and publishing constraints
+```
+
+### Remote operations
+
+- Push only when the user explicitly requests it.
+- Require explicit user authorization before force-pushing, rewriting published history, deleting branches or merging a pull request.
+- When the user confirms a branch has been merged, switch to `main` and fast-forward it from the remote.
+
+### Multiple agents
+
+- The coordinating agent manages branches, reviews and verifies the combined changes, and creates the commits.
+- Subagents work within their assigned files and leave changes uncommitted unless explicitly instructed otherwise.
+
 ## Optional plan and goal workflow
 
 Use the workflow below only when the user explicitly asks you to propose a plan. For other requests, proceed directly with the authorized work and verify the result. Skip the proposal, plan file and goal-setting step unless requested.
