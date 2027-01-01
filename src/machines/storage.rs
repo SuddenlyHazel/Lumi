@@ -111,7 +111,7 @@ impl Pool {
         Ok(())
     }
 
-    /// Rebuild VM records from the workspace and return the IDs of draft
+    /// Rebuild VM records from the workspace and return the IDs of
     /// VMs that should start automatically.
     pub(super) async fn load_units(&self) -> Result<Vec<MachineId>> {
         let loaded = self
@@ -132,7 +132,7 @@ impl Pool {
         let mut start = Vec::new();
         let mut units = self.0.units.lock().await;
         for (id, published, prefs) in loaded {
-            if !published && prefs.always {
+            if prefs.always {
                 start.push(id);
             }
             let unit = units

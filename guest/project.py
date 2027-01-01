@@ -188,10 +188,10 @@ class LaunchError(RuntimeError):
     pass
 
 
-def refresh():
+def refresh(action="refresh"):
     try:
         subprocess.run(
-            [sys.executable, "-I", str(TOOLS_DIR / "serve.py"), "refresh"],
+            [sys.executable, "-I", str(TOOLS_DIR / "serve.py"), action],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

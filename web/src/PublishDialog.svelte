@@ -11,7 +11,8 @@
     type PublishedApp,
   } from './workspace'
 
-  let { project, app }: { project: Project; app: AppState } = $props()
+  let { project, app, services }: { services: () => void; project: Project; app: AppState } =
+    $props()
   type Publication = PublishedApp & { active: boolean }
   let dialog: HTMLDialogElement
   let publication = $state<Publication | null>()
@@ -139,6 +140,15 @@
           <code>{new URL(link, location.origin).href}</code>
         {/if}
       </div>
+      <button
+        disabled={!!pending}
+        onclick={() => {
+          dialog.close()
+          services()
+        }}
+      >
+        View services
+      </button>
       {#if current}
         <p>
           Everyone signed in to Lumi can use this version. Edits stay private until you publish

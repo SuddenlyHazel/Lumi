@@ -37,7 +37,14 @@ Yes. Run the broker as a background job alongside the web server. Lumi doesn’t
 
 ```json
 {
-  "jobs": ["./mqtt-broker"],
+  "jobs": [
+    {
+      "name": "broker",
+      "command": "./mqtt-broker",
+      "restart": "always",
+      "tcpExport": "mqtt"
+    }
+  ],
   "exports": {
     "mqtt": { "protocol": "tcp", "port": 1883 }
   }
@@ -48,7 +55,21 @@ The job starts the broker. The export lets [other Lumi apps](#connect-to-another
 
 Jobs pause while the VM sleeps. A [new connection can wake it](networking.md#wake-up-and-suspension). Each connected sensor keeps the VM awake and uses one of its [64 shared service connection slots](networking.md#capacity-and-failure-modes).
 
-If the broker exits, Lumi logs the exit in `/data/lumi-server.log` and leaves the web server running. Lumi checks the web server on port `8080` and won’t automatically restart a failed job. A working dashboard alone doesn’t tell you whether the broker is running.
+To start the broker whenever Lumi starts, open **My drafts → Services → Published app** and turn on **Keep running when idle**. Configure the draft separately in **App server**. Keep broker records in `/data`. Clients should reconnect after a restart or update.
+
+### Restart a background job
+
+Use a command string like `"python import.py"` for work that should run once each time the app server starts. Lumi records the exit and leaves it alone. A restart of the whole app runs that command again.
+
+For a service that should keep running, use a named job as in the broker example. Choose a unique lowercase name up to 63 characters, using letters, digits and internal hyphens. Keep the command in the foreground. You can mix strings and named jobs in the same list, up to 128 jobs.
+
+- With `"restart": "always"`, an unexpected exit, even a successful one, restarts just that job. Lumi waits 1, 2 and 4 seconds between attempts, then shows **Failed**. A minute of continuous success resets the retry count.
+- Without `tcpExport`, **Running** means the process is alive. For a TCP service, set `tcpExport` to the name of an export. The job or one of its children must listen on that port within 20 seconds. Losing the listener for 5 seconds also triggers recovery.
+- When publishing, all explicitly checked listeners have 20 seconds together to open. If one fails, Lumi rejects the update and tries to reopen the previous release. Check for data changes the failed update may already have made.
+
+Under **My drafts → Services**, choose **Draft** or **Published app**. Check the web server and each job separately. Open **Recent activity** for timestamps and select **Retry** after a failure to start a fresh round of attempts. Checking status leaves sleeping apps asleep. Full command output stays in `/data/lumi-server.log` in the VM.
+
+**Listening** in **Network** means the host port is open. **Listening** beside the job in **Services** means the process owns a listening socket in the VM. To check MQTT delivery, send a reading from a sensor and verify that a subscriber receives it.
 
 ## Connect to another Lumi app
 
@@ -276,7 +297,7 @@ Use the environment variables that Lumi sets for each process.
 
 Lumi forwards requests from the app’s address to port `8080` inside the VM. Local apps use `http://<app-id>.localhost:7842/` by default. [Hosted apps](hosting.md#share-lumi-over-https) use HTTPS. Use relative URLs for fetch requests and `wss:` for WebSockets on HTTPS pages. Select **Open app in new tab** to see your project’s address.
 
-- For scheduled work between visits to your draft, enable **Keep running when idle** in **App server**. A published app follows the server’s [idle timeout](hosting.md#configure-the-workspace). Jobs pause while their VM sleeps. Traffic to a [declared service can wake the VM](networking.md#wake-up-and-suspension).
+- To run jobs between visits, [enable **Keep running when idle**](hosting.md#keep-one-app-running-or-change-its-network-access) separately for each copy. Jobs pause while their VM sleeps. Traffic to a [declared service can wake the VM](networking.md#wake-up-and-suspension).
 - If your server reloads code on its own, set `"hmr": true`. Changes to `lumi.json` or files that Lumi watches for background jobs can still restart the processes.
 - To call an external service or [connect to another app](networking.md), make the request from the VM. The browser can only connect to the app’s own address. Bundle client libraries locally.
 - Start listening on `HOST` and `PORT` before you connect to another app. New `.lumi` aliases become available once Lumi saves the edit. Connect in the background or on demand and handle a failed connection at startup.

@@ -85,7 +85,7 @@ For every routed option, services bound exclusively to guest loopback need a dif
 | Accept on the host, as today | The host completes the handshake. The client can still time out waiting for a greeting. | Hold the first datagram until a listener is ready. |
 | Queue packets before forwarding | Hold the SYN until the service can answer. The client's connection timeout now includes wake time. | Hold a bounded number of packets per sender. A single datagram must be enough to trigger wake and delivery. |
 | Wake and rely on retries | A later SYN may succeed if the client is still trying. | A one-shot event disappears. Unsuitable for the controller case. |
-| Keep the VM running | No idle wake delay. A restart still interrupts service. | Useful for live music where a late event is useless. Today a [publication follows the workspace idle timeout](hosting.md#keep-one-app-running-or-change-its-network-access). |
+| Keep the VM running | No idle wake delay. A restart still interrupts service. | Useful for live music where a late event is useless. Owners can [keep a published app running between visits](hosting.md#keep-one-app-running-or-change-its-network-access). |
 
 In the [published port tests](#integration-in-lumi), the first TCP exchange and the first UDP reply each took several seconds. A client with a shorter timeout can give up while the VM is still starting.
 

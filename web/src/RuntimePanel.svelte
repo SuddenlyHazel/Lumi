@@ -8,6 +8,7 @@
     errorId,
     busy,
     pending,
+    services,
     apply,
   }: {
     runtime?: Runtime
@@ -15,6 +16,7 @@
     errorId?: string
     busy: boolean
     pending?: RuntimeAction
+    services: () => void
     apply: (action: RuntimeAction) => Promise<void>
   } = $props()
 
@@ -65,6 +67,14 @@
     </button>
   </div>
   <p role="status">{label}</p>
+  <button
+    onclick={() => {
+      dialog.close()
+      services()
+    }}
+  >
+    View services
+  </button>
   {#if error}
     <p role="alert">{error}</p>
     <ErrorReference id={errorId} />

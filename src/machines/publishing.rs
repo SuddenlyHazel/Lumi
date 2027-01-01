@@ -114,10 +114,8 @@ impl Pool {
             receipt.commit == expected,
             "Unexpected published Git commit."
         );
-        live.prefs = Preferences {
-            network,
-            ..Preferences::default()
-        };
+        // The owner controls the published VM independently of the draft.
+        live.prefs.network = network;
         self.register(u, live, boot.port, link).await
     }
 
@@ -211,6 +209,9 @@ impl Pool {
         };
         // Block new proxy requests and stop the old server and its jobs
         // before replacing files. Never touch the published /data volume.
+        if !previous.as_ref().is_some_and(|p| p.active) {
+            live.prefs.always = false;
+        }
         if previous.is_some() {
             self.retire_boot(dest, &mut live, Operation::Stop)
                 .await
@@ -300,6 +301,7 @@ impl Pool {
         revision: i64,
         owner: String,
         auth: Auth,
+        expected: Option<String>,
     ) -> Result<Value> {
         let owner = self
             .storage(move |site| {
@@ -315,11 +317,17 @@ impl Pool {
         let _edit = source.edit.try_lock().context(ProjectError::Conflict(
             "Wait for the current edit to finish.",
         ))?;
-        let dest = self
+        let current = self
             .storage(move |site| site.publication(id))
             .await?
-            .context(ProjectError::NotFound("This app has not been published."))?
-            .id;
+            .context(ProjectError::NotFound("This app has not been published."))?;
+        let dest = current.id;
+        if let Some(expected) = expected {
+            ensure!(
+                current.active && current.tag() == expected,
+                ProjectError::Conflict("The published app changed. Reopen Services.")
+            );
+        }
         let u = self.publication_unit(dest).await?;
         let mut live = u.state.lock().await;
         // Revoking a link must succeed even when every slot is in use.
@@ -330,6 +338,7 @@ impl Pool {
         live.disconnect();
         live.ports.close().await;
         auth.revoke_app(dest);
+        live.prefs.always = false;
         live.prefs.wakeable = false;
         let persisted = self.persist(dest, live.prefs).await;
         invoke(self.root(dest).await?, dest, Operation::StopRunning, None)

@@ -46,6 +46,7 @@ class Publication(DraftFixture):
         self.assert_live(state["commit"], "Work in progress")
         self.assertEqual(project.git("for-each-ref", "refs/lumi/export/"), "")
         self.assertEqual(self.install(export), {"commit": export["commit"]})
+        self.refresh.assert_called_with("publish")
         self.assertEqual((self.published / "index.html").read_text(), "Published")
         self.assertEqual((self.published / "photo.png").read_bytes(), blob)
         self.assertTrue(os.access(self.published / "run", os.X_OK))
@@ -66,6 +67,7 @@ class Publication(DraftFixture):
         builds = self.published / "node_modules/builds"
         self.assertEqual(builds.read_text(), "One")
         self.assertEqual(self.release(first), first)
+        self.refresh.assert_called_with()
         self.assertEqual(builds.read_text(), "One")
 
         second = project.operation("export", self.finish({"index.html": "Two"}))

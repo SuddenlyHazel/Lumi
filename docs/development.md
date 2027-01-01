@@ -54,6 +54,8 @@ Run `make browsers` once to install Chromium, then run `make verify`. Choose add
 
 The [lifecycle test](../web/tests/lifecycle.spec.ts) in `make test-vm` runs two offline apps. It checks that a 55-second handler finishes with an eight-second idle timeout, rotating a key preserves wake-up, and closing a tab during startup leaves one running VM. It also crashes a server after a write to check for duplicates and shuts Lumi down with a browser stream still open.
 
+The [service supervision test](../web/tests/services.spec.ts) bundles a test-only Aedes broker from the locked web dependencies. Two MQTT clients exchange a retained reading through a loopback forward. It checks crash recovery, retry limits, owner access, VM capacity, sleep, failed updates and unpublishing. The broker accepts test commands that deliberately crash it. Keep this fixture in a disposable workspace. After `make build`, run just this scenario with `cd web && LUMI_KVM_TEST=1 ./node_modules/.bin/playwright test tests/services.spec.ts`. For quick process and timing checks without KVM, run `python3 -B -m unittest discover -s guest -p test_supervision.py` on Linux with Python 3.11 or newer.
+
 The [offline repository tests](../src/repository/offline/tests.rs) use Git and `mkfs.ext4` from `e2fsprogs` to build temporary disk images. They compare reads with Git before and after packing the repository. The installed Lumi executable reads those images directly, without a host Git process or a filesystem mount.
 
 `make test-vm` runs one test at a time by default. On a host with enough memory and scratch space for two independent sets of VMs, run `make test-vm KVM_WORKERS=2`. Playwright saves failed VM test traces in `target/vm-results/`.

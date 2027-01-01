@@ -48,6 +48,7 @@
     firstPrompt,
     home,
     signedIn,
+    showServices,
     showUsage,
     showNetwork,
     appearancePicker,
@@ -57,6 +58,7 @@
     host: Host
     firstPrompt: string
     home: () => void
+    showServices: (project: Project, published: boolean) => void
     showUsage: () => void
     showNetwork: () => void
     appearancePicker: Snippet
@@ -397,6 +399,7 @@
     <strong>{project.title}</strong>
     {#if hasVM}
       <RuntimePanel
+        services={() => showServices(project, false)}
         {runtime}
         error={issue}
         errorId={runtimeErrorId}
@@ -523,7 +526,12 @@
   />
   <VersionsDialog bind:this={versions} restored={hasVM ? install : undefined} />
   {#if signedIn && hasVM && app}
-    <PublishDialog bind:this={publish} {project} {app} />
+    <PublishDialog
+      services={() => showServices(project, true)}
+      bind:this={publish}
+      {project}
+      {app}
+    />
   {/if}
   <section class="stage">
     {#if app?.ready && preview}

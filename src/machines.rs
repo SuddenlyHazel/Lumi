@@ -41,7 +41,10 @@ mod capacity;
 mod ingress;
 mod publishing;
 mod storage;
+mod supervision;
 mod traffic;
+
+pub(crate) use supervision::ServiceAction;
 
 pub(crate) use ingress::{Decision, Forwards, PortPolicy};
 
@@ -120,7 +123,7 @@ struct Preferences {
     /// The VM has opened its repository at least once, even if the project
     /// has no saved versions yet. Never replace a missing disk after this.
     initialized: bool,
-    /// Start the draft VM with Lumi and keep it running between visits.
+    /// Start the VM with Lumi and keep it running between visits.
     always: bool,
     /// Allow outbound network access and, for drafts, approved connections.
     /// Private service traffic still works when this is off.
@@ -166,7 +169,7 @@ enum Halt {
 
 /// Mutable VM state protected by [`Unit::state`], including between boots.
 struct Live {
-    /// Always-on drafts keep their reservation between boots, even if a
+    /// Always-on VMs keep their reservation between boots, even if a
     /// credential change, failed start or aborted edit leaves them offline.
     slot: Option<tokio::sync::OwnedSemaphorePermit>,
     /// Present once Lumi registers the VM. The app server can still be down.
@@ -180,6 +183,20 @@ struct Live {
 }
 
 impl Live {
+    fn state(&self, u: &Unit, idle: Duration) -> &'static str {
+        if self.running.is_some() {
+            if !u.busy() && u.elapsed().as_secs() >= idle.as_secs().clamp(2, 60) {
+                "idle"
+            } else {
+                "active"
+            }
+        } else if self.prefs.wakeable {
+            "suspended"
+        } else {
+            "stopped"
+        }
+    }
+
     /// Call only once the worker has confirmed the guest is no longer running.
     fn release_if_auto(&mut self) {
         if !self.prefs.always {
@@ -399,7 +416,9 @@ async fn command<T: Send + 'static>(
                     }
                     tracing::warn!(duration_ms, outcome = "failed", "VM command finished");
                 }
-                Ok(_) if operation == "status" => tracing::debug!(duration_ms, "VM status checked"),
+                Ok(_) if matches!(operation, "status" | "services") => {
+                    tracing::debug!(duration_ms, "VM status checked")
+                }
                 Ok(_) => tracing::info!(duration_ms, outcome = "completed", "VM command finished"),
             }
             result
@@ -1045,6 +1064,26 @@ impl Pool {
         Ok(())
     }
 
+    async fn set_always(&self, u: &Unit, live: &mut Live, always: bool) -> Result<()> {
+        if always {
+            self.wake(u, live, false).await?;
+        } else if live.running.is_none() && live.slot.is_some() {
+            // A failed boot may have left a detached worker behind.
+            self.retire_boot(u.id, live, Operation::StopRunning).await?;
+        }
+        let prefs = Preferences {
+            always,
+            ..live.prefs
+        };
+        self.persist(u.id, prefs).await?;
+        live.prefs = prefs;
+        if live.running.is_none() {
+            live.release_if_auto();
+        }
+        u.touch();
+        Ok(())
+    }
+
     /// Apply a VM action from the studio's **App server** menu.
     ///
     /// `status` reports the pool's view of the VM. It skips the app server
@@ -1055,24 +1094,8 @@ impl Pool {
         match action {
             "status" => (),
             "auto" | "always-on" => {
-                let always = action == "always-on";
-                if always {
-                    self.wake(&u, &mut live, false).await?;
-                } else if live.running.is_none() && live.slot.is_some() {
-                    // A failed boot may have left a detached worker behind.
-                    self.retire_boot(id, &mut live, Operation::StopRunning)
-                        .await?;
-                }
-                let prefs = Preferences {
-                    always,
-                    ..live.prefs
-                };
-                self.persist(id, prefs).await?;
-                live.prefs = prefs;
-                if live.running.is_none() {
-                    live.release_if_auto();
-                }
-                u.touch();
+                self.set_always(&u, &mut live, action == "always-on")
+                    .await?;
             }
             "start" => {
                 self.check(&u, &mut live).await?;
@@ -1098,17 +1121,7 @@ impl Pool {
             }
             _ => bail!(ProjectError::BadRequest("Unknown workspace action.")),
         }
-        let state = if live.running.is_some() {
-            if !u.busy() && u.elapsed().as_secs() >= self.0.idle.as_secs().clamp(2, 60) {
-                "idle"
-            } else {
-                "active"
-            }
-        } else if live.prefs.wakeable {
-            "suspended"
-        } else {
-            "stopped"
-        };
+        let state = live.state(&u, self.0.idle);
         if action != "status" {
             // The match above accepts only known actions. Never log a rejected value.
             tracing::info!(project_id = %id, operation = action, state, "VM control applied");
@@ -1139,9 +1152,9 @@ impl Pool {
         self.wake(unit, live, false).await
     }
 
-    /// Restore the registry and schedule startup for always-on drafts.
+    /// Restore the registry and schedule startup for always-on VMs.
     ///
-    /// Check always-on drafts and suspend idle VMs once their leases end.
+    /// Check always-on VMs and suspend idle VMs once their leases end.
     pub async fn launch(&self) -> Result<()> {
         let pool = self.clone();
         // Prune unreferenced checkpoint chunks under the workspace lock.

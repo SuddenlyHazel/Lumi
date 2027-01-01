@@ -2,6 +2,7 @@
   import { onMount } from 'svelte'
   import { MediaQuery } from 'svelte/reactivity'
   import {
+    Activity,
     ArrowLeft,
     ArrowRight,
     ArrowUpRight,
@@ -19,6 +20,7 @@
     SunMoon,
     X,
   } from '@lucide/svelte'
+  import ServicesDialog from './ServicesDialog.svelte'
   import Builder from './Builder.svelte'
   import PublishedApps from './PublishedApps.svelte'
   import ConnectionsDialog from './ConnectionsDialog.svelte'
@@ -70,6 +72,8 @@
   }
   let session = $state<Session>()
   let usage: UsageDialog
+  let services: ServicesDialog
+  let catalog = $state(0)
   let versions = $state<VersionsDialog>()
   let network = $state<NetworkDialog>()
   let connections = $state<ConnectionsDialog>()
@@ -202,6 +206,7 @@
 {/snippet}
 
 <UsageDialog bind:this={usage} />
+<ServicesDialog bind:this={services} signedIn={!!account} unpublished={() => catalog++} />
 <NetworkDialog bind:this={network} local={!account} />
 {#if !session || (session.enabled && !session.user)}
   <main class="signin">
@@ -230,6 +235,7 @@
       {firstPrompt}
       {home}
       signedIn={!!account}
+      showServices={(project, published) => services.open(project, published)}
       showUsage={() => usage.open()}
       showNetwork={() => network?.open()}
       saved={(project) => openDraft(project, true)}
@@ -423,7 +429,7 @@
         {#if error}<p role="alert">{error} <button onclick={load}>Retry</button></p>{/if}
       </section>
       {#if account && host?.vm}
-        <PublishedApps />
+        {#key catalog}<PublishedApps />{/key}
       {/if}
       {#if projects.length}
         <VersionsDialog bind:this={versions} />
@@ -452,6 +458,18 @@
               >
                 <History size={17} /><span>History</span>
               </button>
+              {#if host?.vm}
+                <button
+                  class="draft-history"
+                  aria-label="Services"
+                  aria-describedby={'draft-' + project.id}
+                  title="Services"
+                  disabled={busy}
+                  onclick={() => services.open(project)}
+                >
+                  <Activity size={17} /><span>Services</span>
+                </button>
+              {/if}
             </div>
           {/each}
         </section>
