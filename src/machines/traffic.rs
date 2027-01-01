@@ -46,8 +46,7 @@ impl Pool {
         let mut response = self.storage(save).await?;
         if self.refresh_services(unit, &mut live).await.is_err() {
             live.revoke();
-            unit.node
-                .failure("Check for conflicting ports and restart the app.");
+            unit.network_failure("Check for conflicting ports and restart the app.");
             tracing::warn!(project_id = %unit.id, "Saved project, but could not update network services");
             response["warning"] = json!(
                 "Saved the project. Check for conflicting ports and restart the app to reconnect its services."
@@ -86,11 +85,11 @@ impl Pool {
             return;
         };
         let Ok(_available) = self.0.connections.try_acquire() else {
-            source.node.failure("The host is busy.");
+            source.network_failure("The host is busy.");
             return;
         };
         let Ok(_space) = source.node.capacity.try_acquire() else {
-            source.node.failure("Too many connections.");
+            source.network_failure("Too many connections.");
             return;
         };
         // Never hold a caller's lifecycle lock while waiting for the
@@ -103,23 +102,23 @@ impl Pool {
             return;
         };
         let Ok((id, port)) = self.resolve_import(id, &request).await else {
-            source
-                .node
-                .failure("Service unavailable. Check the import and publication.");
+            source.network_failure("Service unavailable. Check the import and publication.");
             return;
         };
         drop(live);
         let Ok(target) = self.unit(id).await else {
-            source.node.failure("Service unavailable.");
+            source.network_failure("Service unavailable.");
             return;
         };
         let Ok(_capacity) = target.node.capacity.try_acquire() else {
-            target.node.failure("Too many connections.");
+            target.network_failure("Too many connections.");
             return;
         };
         let setup = async {
             let pair = request.dial(&target.node, &self.0.site, id).await?;
-            let (_, lease, receiver) = self.acquire(target.clone(), Some(opened)).await?;
+            let (_, lease, receiver) = self
+                .acquire(target.clone(), Some(opened), "imported service")
+                .await?;
             // Publication or a save may have committed while this call
             // waited for the machine. Never redirect a stale request.
             ensure!(
@@ -129,9 +128,7 @@ impl Pool {
             Ok::<_, anyhow::Error>((pair, lease, receiver))
         };
         let Ok(Ok((pair, _lease, receiver))) = timeout(SERVICE_SETUP_TIMEOUT, setup).await else {
-            target
-                .node
-                .failure("The service is stopped or could not start.");
+            target.network_failure("The service is stopped or could not start.");
             tracing::warn!(destination=%id,"Service connection unavailable");
             return;
         };
@@ -140,9 +137,7 @@ impl Pool {
             .await
             .is_err()
         {
-            target
-                .node
-                .failure("The service did not respond or the connection closed.");
+            target.network_failure("The service did not respond or the connection closed.");
             tracing::warn!(destination=%id,"Service connection ended early");
         }
     }
@@ -258,14 +253,22 @@ mod tests {
         // Force preparation to fail before the guest worker can start.
         dir.close()?;
         let opened = Instant::now();
-        assert!(pool.acquire(unit.clone(), Some(opened)).await.is_err());
+        assert!(
+            pool.acquire(unit.clone(), Some(opened), "imported service")
+                .await
+                .is_err()
+        );
         let failed = unit
             .state
             .lock()
             .await
             .invalidated
             .context("Missing failed boot")?;
-        assert!(pool.acquire(unit.clone(), Some(opened)).await.is_err());
+        assert!(
+            pool.acquire(unit.clone(), Some(opened), "imported service")
+                .await
+                .is_err()
+        );
         let live = unit.state.lock().await;
         assert_eq!(live.invalidated, Some(failed));
         assert!(live.running.is_none());

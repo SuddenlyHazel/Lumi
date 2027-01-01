@@ -181,7 +181,7 @@ impl Pool {
             {
                 live.ports.replace(ports, self, &unit).await;
             } else {
-                unit.node.failure(
+                unit.network_failure(
                     "Could not reopen the host ports. Check the host settings and publish again.",
                 );
             }
@@ -462,7 +462,7 @@ impl Target {
             pool.0.connections.clone().try_acquire_owned(),
             unit.node.capacity.clone().try_acquire_owned(),
         ) else {
-            unit.node.failure("Too many connections.");
+            unit.network_failure("Too many connections.");
             return None;
         };
         Some(Open {
@@ -499,18 +499,19 @@ impl Target {
 impl Open {
     #[tracing::instrument(name="network.forward",skip_all,fields(app_id=%self.unit.id,protocol=?self.protocol))]
     async fn run(self, peer: net::SocketAddr, relay: impl AsyncFnOnce(TcpStream) -> Result<()>) {
-        let acquire = self.pool.acquire(self.unit.clone(), Some(self.opened));
+        let acquire =
+            self.pool
+                .acquire(self.unit.clone(), Some(self.opened), "forwarded connection");
         let Ok(Ok((_, _lease, receiver))) = timeout(SERVICE_SETUP_TIMEOUT, acquire).await else {
             self.unit
-                .node
-                .failure("The service is stopped or could not start.");
+                .network_failure("The service is stopped or could not start.");
             return;
         };
         if let Err(message) = receiver
             .forward(self.protocol, self.port, peer, &self.unit.node, relay)
             .await
         {
-            self.unit.node.failure(message);
+            self.unit.network_failure(message);
         }
     }
 }

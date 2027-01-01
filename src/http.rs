@@ -465,6 +465,7 @@ async fn usage(
 }
 
 async fn status(
+    #[cfg(feature = "microvm")] Extension(user): Extension<User>,
     #[cfg(feature = "microvm")] proxy: Option<axum::Extension<crate::proxy::Proxy>>,
 ) -> Json<Value> {
     #[cfg(feature = "microvm")]
@@ -479,9 +480,13 @@ async fn status(
     let frame_src = "";
     #[cfg(not(feature = "microvm"))]
     let agent = json!({"ready":false,"reason":"This build does not include a coding agent."});
-    Json(
-        json!({"version":env!("CARGO_PKG_VERSION"),"sqlite":rusqlite::version(),"vm":vm,"agent":agent,"frameSrc":frame_src}),
-    )
+    #[allow(unused_mut)]
+    let mut status = json!({"version":env!("CARGO_PKG_VERSION"),"sqlite":rusqlite::version(),"vm":vm,"agent":agent,"frameSrc":frame_src});
+    #[cfg(feature = "microvm")]
+    if crate::operations::admin(&user.id) {
+        status["operations"] = json!(true);
+    }
+    Json(status)
 }
 
 // Serve regular blobs from the accepted commit, never live guest paths.
@@ -695,6 +700,7 @@ fn router(site: Workspace, auth: Auth) -> Router {
     #[cfg(feature = "microvm")]
     let routes = routes
         .merge(crate::connections::router())
+        .merge(crate::operations::router())
         .route("/api/network", get(projects::network))
         .route(
             "/api/network/policy",
@@ -786,9 +792,11 @@ pub async fn serve(site: Workspace, config: crate::hosting::Config) -> Result<()
             },
         )
         .await?;
+        crate::operations::start_journal(pool.clone());
         pool.launch().await?;
+        let board = crate::operations::start(pool.clone())?;
         readiness.store(true, std::sync::atomic::Ordering::Release);
-        routes
+        routes.layer(Extension(board))
     };
     #[cfg(not(feature = "microvm"))]
     let routes = router(site.clone(), auth).layer(Extension(site));
@@ -830,7 +838,10 @@ pub async fn serve(site: Workspace, config: crate::hosting::Config) -> Result<()
         }
     };
     #[cfg(feature = "microvm")]
-    pool.shutdown().await;
+    {
+        pool.shutdown().await;
+        crate::operations::flush().await;
+    }
     result?;
     tracing::info!("Lumi stopped");
     Ok(())

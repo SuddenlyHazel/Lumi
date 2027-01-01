@@ -23,7 +23,7 @@ fn preferences(site: &Workspace, id: MachineId) -> Result<Option<Preferences>> {
 
 impl Pool {
     /// Run synchronous workspace I/O on a blocking worker in the caller's trace span.
-    pub(super) async fn storage<T: Send + 'static>(
+    pub(crate) async fn storage<T: Send + 'static>(
         &self,
         run: impl FnOnce(&Workspace) -> Result<T> + Send + 'static,
     ) -> Result<T> {

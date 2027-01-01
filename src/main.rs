@@ -15,6 +15,7 @@ cfg_if::cfg_if! {
         mod gateway;
         mod machines;
         mod monitor;
+        mod operations;
         mod network;
         mod proxy;
         mod vm;

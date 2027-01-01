@@ -42,6 +42,7 @@ use tracing::{Instrument, Span, field::Empty, info_span};
 mod capacity;
 mod deployments;
 mod ingress;
+mod operations;
 mod publishing;
 mod storage;
 mod supervision;
@@ -66,6 +67,7 @@ pub struct Pool(Arc<Inner>);
 /// Workspace-wide resources shared by every [`Pool`].
 struct Inner {
     capacity: Option<capacity::Capacity>,
+    withheld: Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
     agent_privileges: AgentPrivileges,
     /// Count registered boots without taking lifecycle locks during a scrape.
     registered: Arc<AtomicUsize>,
@@ -154,6 +156,8 @@ impl Default for Preferences {
 /// The host keeps these handles across app server restarts. Each VM boot
 /// gets a fresh flag so a late proxy failure only affects the original boot.
 struct Running {
+    boot: crate::operations::Boot,
+    inspection: Option<(Instant, Value)>,
     /// Keep this boot counted until its handles drop.
     _registration: capacity::Registration,
     /// Host loopback port forwarded to the app server on port 8080 in the VM.
@@ -294,6 +298,12 @@ impl Unit {
             pins: AtomicUsize::new(0),
             used: SyncMutex::new(Instant::now()),
         })
+    }
+
+    fn network_failure(&self, message: &'static str) {
+        if self.node.failure(message) {
+            crate::operations::event(Some(self.id), "network", true, message.into());
+        }
     }
 
     fn touch(&self) {
@@ -440,7 +450,7 @@ async fn command<T: Send + 'static>(
                     }
                     tracing::warn!(duration_ms, outcome = "failed", "VM command finished");
                 }
-                Ok(_) if matches!(operation, "status" | "services") => {
+                Ok(_) if matches!(operation, "status" | "services" | "inspect" | "logs") => {
                     tracing::debug!(duration_ms, "VM status checked")
                 }
                 Ok(_) => tracing::info!(duration_ms, outcome = "completed", "VM command finished"),
@@ -510,6 +520,7 @@ impl Pool {
             .unwrap_or(900);
         Self(Arc::new(Inner {
             capacity: None,
+            withheld: Mutex::default(),
             agent_privileges: AgentPrivileges::default(),
             registered: Arc::default(),
             connections: Arc::new(tokio::sync::Semaphore::new(512)),
@@ -548,6 +559,7 @@ impl Pool {
         live: &mut Live,
         port: u16,
         link: network::Link,
+        reason: &'static str,
     ) -> Result<()> {
         let id = unit.id;
         let prefs = Preferences {
@@ -562,6 +574,8 @@ impl Pool {
             self.listen(id, &link);
         }
         live.running = Some(Running {
+            boot: crate::operations::Boot::new(id, reason),
+            inspection: None,
             _registration: capacity::Registration::new(&self.0.registered),
             port,
             link,
@@ -575,7 +589,13 @@ impl Pool {
     ///
     /// With `editing` set, keep the draft VM running even if its app server
     /// fails to start. This lets Pi or a restore repair the startup command.
-    async fn wake(&self, u: &Unit, live: &mut Live, editing: bool) -> Result<()> {
+    async fn wake(
+        &self,
+        u: &Unit,
+        live: &mut Live,
+        editing: bool,
+        reason: &'static str,
+    ) -> Result<()> {
         self.ensure_open()?;
         ensure!(
             !u.published || !editing,
@@ -588,8 +608,22 @@ impl Pool {
         self.ensure_open()?;
         live.begin_wake();
         let start = Instant::now();
-        let result = self.boot(u, live, editing).await;
+        let result = self.boot(u, live, editing, reason).await;
         crate::monitor::wake(start.elapsed(), result.is_ok());
+        crate::operations::event(
+            Some(u.id),
+            "lifecycle",
+            result.is_err(),
+            format!(
+                "{} via {reason} ({} ms)",
+                if result.is_ok() {
+                    "Woke"
+                } else {
+                    "Wake failed"
+                },
+                start.elapsed().as_millis()
+            ),
+        );
         if result.is_err() {
             // A failed prepare never launched a worker. Otherwise confirm
             // that any partially started VM has stopped before admitting more.
@@ -606,9 +640,15 @@ impl Pool {
         result
     }
 
-    async fn boot(&self, u: &Unit, live: &mut Live, editing: bool) -> Result<()> {
+    async fn boot(
+        &self,
+        u: &Unit,
+        live: &mut Live,
+        editing: bool,
+        reason: &'static str,
+    ) -> Result<()> {
         if u.published {
-            return self.wake_release(u, live).await;
+            return self.wake_release(u, live, reason).await;
         }
         let started = Instant::now();
         tracing::info!(project_id = %u.id, resuming = live.prefs.wakeable, "Waking project VM");
@@ -657,7 +697,7 @@ impl Pool {
                 }
                 tracing::warn!(project_id = %u.id, "Opening workspace to repair the app server");
             }
-            self.register(u, live, boot.port, link).await
+            self.register(u, live, boot.port, link, reason).await
         }
         .await;
         let duration_ms = started.elapsed().as_millis() as u64;
@@ -727,7 +767,7 @@ impl Pool {
     /// cancels the wait while the pool finishes registration or cleanup.
     pub async fn resolve(&self, id: MachineId) -> Result<(u16, Lease)> {
         let unit = self.unit(id).await?;
-        let (port, lease, _) = self.acquire(unit, None).await?;
+        let (port, lease, _) = self.acquire(unit, None, "app visit").await?;
         Ok((port, lease))
     }
 
@@ -737,6 +777,7 @@ impl Pool {
         &self,
         unit: Arc<Unit>,
         service_opened: Option<Instant>,
+        reason: &'static str,
     ) -> Result<(u16, Lease, network::Receiver)> {
         let mut live = unit.state.clone().lock_owned().await;
         self.ensure_open()?;
@@ -766,7 +807,7 @@ impl Pool {
             async move {
                 let started = Instant::now();
                 let sleeping = live.running.is_none();
-                if let Err(error) = pool.check(&unit, &mut live).await {
+                if let Err(error) = pool.check(&unit, &mut live, reason).await {
                     // Other opens waiting on the same failed start must not
                     // each trigger another boot.
                     live.invalidated = Some(Instant::now());
@@ -851,7 +892,8 @@ impl Pool {
     async fn open_edit(&self, unit: Arc<Unit>, lock: OwnedMutexGuard<()>) -> Result<Edit> {
         let id = unit.id;
         let mut live = unit.state.lock().await;
-        self.wake(&unit, &mut live, true).await?;
+        self.wake(&unit, &mut live, true, "agent or project edit")
+            .await?;
         Ok(Edit {
             _lock: lock,
             lease: live.pin(&unit)?.1,
@@ -1096,6 +1138,18 @@ impl Pool {
             return Err(error);
         }
         live.prefs = prefs;
+        crate::operations::event(
+            Some(u.id),
+            "lifecycle",
+            false,
+            match halt {
+                Halt::Stop => "Stopped",
+                Halt::Suspend => "Suspended",
+                Halt::Restart { .. } => "Restarting",
+                Halt::Shutdown => "Host shutdown",
+            }
+            .into(),
+        );
         if !matches!(halt, Halt::Restart { .. }) {
             live.slot.take();
         }
@@ -1104,7 +1158,7 @@ impl Pool {
 
     async fn set_always(&self, u: &Unit, live: &mut Live, always: bool) -> Result<()> {
         if always {
-            self.wake(u, live, false).await?;
+            self.wake(u, live, false, "always on").await?;
         } else if live.running.is_none() && live.slot.is_some() {
             // A failed boot may have left a detached worker behind.
             self.retire_boot(u.id, live, Operation::StopRunning).await?;
@@ -1136,7 +1190,7 @@ impl Pool {
                     .await?;
             }
             "start" => {
-                self.check(&u, &mut live).await?;
+                self.check(&u, &mut live, "studio start").await?;
                 u.touch();
             }
             "stop" | "suspend" | "restart" | "network-on" | "network-off" => {
@@ -1154,7 +1208,7 @@ impl Pool {
                 };
                 self.stop(&u, &mut live, halt).await?;
                 if !matches!(action, "stop" | "suspend") {
-                    self.wake(&u, &mut live, false).await?;
+                    self.wake(&u, &mut live, false, "studio restart").await?;
                 }
             }
             _ => bail!(ProjectError::BadRequest("Unknown workspace action.")),
@@ -1173,7 +1227,7 @@ impl Pool {
 
     /// Check the app server as well as its VM when no lease is active.
     /// A custom server can exit while the VM is still running.
-    async fn check(&self, unit: &Unit, live: &mut Live) -> Result<()> {
+    async fn check(&self, unit: &Unit, live: &mut Live, reason: &'static str) -> Result<()> {
         if let Some(running) = &live.running
             && !unit.busy()
         {
@@ -1184,10 +1238,16 @@ impl Pool {
                 .is_err()
             {
                 tracing::warn!(project_id = %unit.id, "VM health check failed, reopening workspace");
+                crate::operations::event(
+                    Some(unit.id),
+                    "health",
+                    true,
+                    "VM health check failed".into(),
+                );
                 live.disconnect();
             }
         }
-        self.wake(unit, live, false).await
+        self.wake(unit, live, false, reason).await
     }
 
     /// Restore the registry and schedule startup for always-on VMs.
@@ -1246,7 +1306,7 @@ impl Pool {
                     let mut live = unit.state.lock().await;
                     // Stop may have cleared always-on since load_units.
                     if live.prefs.always {
-                        pool.check(&unit, &mut live).await?;
+                        pool.check(&unit, &mut live, "startup").await?;
                     }
                     Ok(())
                 })
@@ -1277,7 +1337,12 @@ impl Pool {
                     };
                     if live.prefs.always {
                         if check && !u.busy() {
-                            maintain(u.id, "health_check", pool.check(&u, &mut live)).await;
+                            maintain(
+                                u.id,
+                                "health_check",
+                                pool.check(&u, &mut live, "maintenance"),
+                            )
+                            .await;
                         }
                         continue;
                     }

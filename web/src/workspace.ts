@@ -20,6 +20,7 @@ export function publishedLink(id: string) {
 }
 
 export type Host = {
+  operations?: boolean
   agent: { ready: boolean; model?: string; reason?: string }
   version: string
   sqlite: string

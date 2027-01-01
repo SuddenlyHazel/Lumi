@@ -148,6 +148,9 @@ Set these variables in the environment that starts Lumi. Restart Lumi after chan
 | `LUMI_NETWORK_OPERATORS` | Unset | Comma-separated Lumi user IDs allowed to [review port requests](#review-requests-in-network) across the host. |
 | `LUMI_FORWARDS_FILE` | Unset | Reads [TCP and UDP port mappings](#forward-a-published-service) from a host JSON file at startup. |
 | `LUMI_MAX_RUNNING_MACHINES` | Unset | Sets a positive limit on [simultaneous VMs](#manage-vm-capacity). |
+| `LUMI_ADMINS` | Unset | Comma-separated Lumi user IDs allowed to use [Operations](#open-operations). |
+| `LUMI_LOG_READERS` | Unset | Comma-separated administrators who may also read private guest and deployment output. |
+| `LUMI_ALERT_CPU`, `LUMI_ALERT_MEMORY`, `LUMI_ALERT_DISK` | `90` each | Host alert thresholds in whole percentages from 1 to 100. |
 | `LUMI_ADMIN_BIND` | Unset | Enables a [private monitoring listener](#monitor-the-host) on a specific IP and port. |
 | `LUMI_METRICS_TOKEN_FILE` | Unset | Path to the bearer token required when monitoring is enabled. |
 | `LUMI_IDLE_SECONDS` | `900` | Sets the idle timeout in seconds. Use `0` to disable automatic suspension. |
@@ -297,6 +300,38 @@ Each always-on draft and active always-on publication keeps a slot across restar
 At capacity, Lumi can suspend the least recently used idle VM early. The eligibility threshold is the idle timeout clamped to 2–60 seconds. Edits, active connections and always-on VMs prevent automatic suspension. Setting `LUMI_IDLE_SECONDS=0` also disables early suspension.
 
 When all slots are busy, the browser gets HTTP 503 with `Retry-After`. Wait for an edit or connection to finish, or stop an unused machine in **App server**. A raw TCP client needs to reconnect. A UDP sender must tolerate lost packets.
+
+## Open Operations
+
+1. [Enable sign-in](#require-sign-in-with-openid-connect). Sign in, select your name and copy your full **Lumi user ID**.
+2. Add your ID to `LUMI_ADMINS` in the environment that starts Lumi and restart the service. To also let an administrator read private output, add their ID to `LUMI_LOG_READERS`. Use commas between IDs.
+3. Open **Operations** from your workspace. Administrators can see app names, owner IDs, machine and service information, and control running machines across the host. Review host port requests separately with [Network permissions](#review-requests-in-network).
+
+The shared local account cannot open Operations. With no administrators configured, Lumi skips the collector. The [Prometheus listener](#monitor-the-host) works independently.
+
+### Read the dashboard
+
+**Overview** shows host CPU, memory and the filesystem containing the workspace. Host CPU reaches 100% when all logical cores are busy. For a VM, 100% means one host core. Host RAM for a VM measures its resident process memory, which includes overhead and shared pages. The **Inside the guest** reading shows what Linux inside the VM sees. Compare that with the assigned 2 vCPUs and 2 GiB of RAM.
+
+**Host information** shows the Lumi version, Linux kernel, host uptime, KVM access, agent privileges, idle timeout and running limit. **Guest allocations** adds up assigned vCPUs and memory for all drafts and active publications, including machines that have never started. If the current running limit is lower, it shows what can run together under that limit. Temporary VMs can also use slots.
+
+**Machines** lists drafts and published copies separately. Open a machine to see the largest guest processes by memory, services, connections, forwarded ports and the app’s deployments. A VM can be running with a failed web server or background job. **Services** shows the last supervisor report. Declared ports alone do not establish that a service is healthy.
+
+**Wake history** groups successful starts and resumes by cause for the selected hour, day or 30 days. For example, a forwarded connection and an app visit count separately. The current run shows its own uptime. Average uptime uses only runs that began in the selected range and have a recorded end. A crash or dropped event can leave the duration unknown. Wake history starts when the host first collects these records.
+
+Lumi samples the host every five seconds, checks responding guests roughly every 20 seconds and scans storage once a minute. Inspections skip busy machines and never start a VM, take a traffic lease or reset its idle timer. Guests can still serve traffic during inspection. Lumi discards late replies after a reboot. Missing readings appear as gaps. The workspace database keeps five-second samples for an hour, minute averages for a day and hourly averages for 30 days.
+
+**Storage** counts allocated blocks for sparse disks, suspended state, checkpoints, runtime files and the database. Hard links count once. Guest logs are part of the guest disk. This is an estimate of files in the workspace. Other directories, filesystem metadata and shared extents can affect the host’s free space.
+
+### Investigate and act
+
+**Logs** searches recent lifecycle events, network and capacity errors, HTTP server failures, alerts, audited actions and deployment stages. Paste a trace ID from a failed request or filter by machine, owner, role, component, level and local time. Lumi shows up to 250 matches. The operations journal keeps up to 50,000 events for 30 days and can drop platform events during overload. Deployment stages follow the app’s own history retention. For detailed server traces, see [Find a failed request](#find-a-failed-request).
+
+**Guest output** requests up to 8 KiB each from the running guest’s server and job log, build log and package installer log, where readable. **Private output** reads retained deployment diagnostics, which expire after seven days. Both actions require the two permissions above and record access in **Audit**. Treat the output as sensitive. Secret filtering is best effort. Lumi does not copy guest logs into the operations journal.
+
+**Suspend**, **Restart** and **Stop** interrupt active connections. Suspend and stop turn off always-on mode. Traffic can wake a suspended machine. Stopping revokes automatic network wake until the app starts again. An edit in progress or a different boot prevents the action. In **Storage**, a configured [VM limit](#manage-vm-capacity) can be lowered temporarily using free slots, then raised back to the configured maximum. A host restart restores that maximum. Each change needs confirmation and a reason. Keep secrets out of the reason.
+
+**Alerts** opens an incident after three consecutive readings at or above a threshold, at full capacity, or with a detected service, port or network failure. A web service or job failure must appear in three separate guest reports from the same boot. Refreshing the page does not advance this count. The journal records both opening and recovery. Open incidents survive a host restart. On supported browsers **Notify me in this tab** sends a browser notification for new incidents while Operations stays open. Use the monitoring listener for unattended monitoring.
 
 ## Monitor the host
 

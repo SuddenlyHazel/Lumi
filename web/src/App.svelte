@@ -20,6 +20,7 @@
     SunMoon,
     X,
   } from '@lucide/svelte'
+  import Operations from './Operations.svelte'
   import ServicesDialog from './ServicesDialog.svelte'
   import Builder from './Builder.svelte'
   import PublishedApps from './PublishedApps.svelte'
@@ -65,6 +66,7 @@
   const preview = () => import('./Preview.svelte')
   let examples: ReturnType<typeof preview> | undefined = $state()
   let projects = $state<Project[]>([])
+  let operations = $state(false)
   let host = $state<Host>()
   type Session = {
     enabled: boolean
@@ -226,6 +228,13 @@
       {/if}
     </div>
   </main>
+{:else if operations && host?.operations}
+  <Operations
+    close={() => {
+      operations = false
+      void load()
+    }}
+  />
 {:else if building && draft && 'id' in draft && host}
   {#key draft.id}
     <Builder
@@ -248,6 +257,19 @@
     </button>
     <div class="workspace-actions">
       {@render appearancePicker()}
+      {#if host?.operations}
+        <button
+          class="usage-link"
+          aria-label="Operations"
+          title="Operations"
+          onclick={() => {
+            operations = true
+            window.scrollTo(0, 0)
+          }}
+        >
+          <Activity size={17} /><span>Operations</span>
+        </button>
+      {/if}
       {#if host?.vm}
         <button
           class="usage-link"

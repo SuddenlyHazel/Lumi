@@ -55,7 +55,7 @@ impl Workspace {
 }
 
 #[cfg(any(test, feature = "microvm"))]
-mod writes {
+pub(crate) mod writes {
     use super::*;
     use crate::project_error::ProjectError;
     use regex::Regex;
@@ -66,7 +66,7 @@ mod writes {
 
     /// Drop suspicious lines before truncating. Otherwise the retained tail
     /// could begin after the prefix identifying a secret.
-    fn diagnostic(text: &str, limit: usize) -> (String, bool) {
+    pub(crate) fn diagnostic(text: &str, limit: usize) -> (String, bool) {
         static SECRET: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(
                 r#"(?ix)
