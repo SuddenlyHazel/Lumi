@@ -103,8 +103,9 @@ impl Node {
         self.status().error = None;
     }
 
-    pub(crate) fn failure(&self, message: &'static str) {
-        self.status().error = Some(message);
+    /// Record each new failure once until the connection recovers.
+    pub(crate) fn failure(&self, message: &'static str) -> bool {
+        self.status().error.replace(message) != Some(message)
     }
 
     pub(crate) fn woke(&self, elapsed: Duration) {

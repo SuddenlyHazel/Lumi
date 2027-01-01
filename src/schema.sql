@@ -200,5 +200,26 @@ CREATE TABLE IF NOT EXISTS model_usage (
 ) STRICT;
 CREATE INDEX IF NOT EXISTS model_usage_by_user ON model_usage(user_id, project, started);
 
+-- The operations sampler runs only on hosts with named administrators.
+CREATE TABLE IF NOT EXISTS ops_samples (
+    vm TEXT NOT NULL, step INTEGER NOT NULL, at INTEGER NOT NULL,
+    cpu REAL NOT NULL, ticks INTEGER NOT NULL, memory INTEGER NOT NULL,
+    disk INTEGER NOT NULL, samples INTEGER NOT NULL, last_active INTEGER,
+    PRIMARY KEY(vm,step,at)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS ops_expiry ON ops_samples(step,at);
+
+CREATE TABLE IF NOT EXISTS ops_events (
+    id INTEGER PRIMARY KEY, at INTEGER NOT NULL, vm TEXT, component TEXT NOT NULL,
+    level TEXT NOT NULL, message TEXT NOT NULL, trace TEXT, actor TEXT
+) STRICT;
+CREATE INDEX IF NOT EXISTS ops_by_vm ON ops_events(vm,at);
+CREATE INDEX IF NOT EXISTS ops_by_time ON ops_events(at);
+
+CREATE TABLE IF NOT EXISTS ops_alerts (
+    key TEXT PRIMARY KEY, vm TEXT, message TEXT NOT NULL,
+    since INTEGER NOT NULL, resolved INTEGER
+) STRICT;
+
 PRAGMA user_version=2;
 COMMIT;

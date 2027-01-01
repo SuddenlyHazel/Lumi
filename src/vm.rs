@@ -476,14 +476,28 @@ pub fn operation(id: MachineId, action: Operation) -> Result<ExitCode> {
                 },
             );
         }
-        Operation::Services => {
+        Operation::Services | Operation::Inspect | Operation::Logs => {
             // This read must never start a VM or delay its retirement indefinitely.
             rt.connect_machine(name)?;
             let mut request = String::new();
             io::stdin().take(512).read_to_string(&mut request)?;
             let (code, out, _) = rt.exec_with_options(
                 name,
-                guest(&["python3", "-I", "/opt/lumi/serve.py", "services", &request]),
+                if action == Operation::Services {
+                    guest(&["python3", "-I", "/opt/lumi/serve.py", "services", &request])
+                } else {
+                    guest(&[
+                        "/usr/bin/python3",
+                        "-I",
+                        "-c",
+                        include_str!("../guest/observe.py"),
+                        if action == Operation::Logs {
+                            "logs"
+                        } else {
+                            "inspect"
+                        },
+                    ])
+                },
                 ExecOptions {
                     timeout: Some(Duration::from_secs(3)),
                     ..Default::default()

@@ -168,7 +168,10 @@ where
                             tokio::select! {
                                 biased;
                                 _ = stop.cancelled() => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-                                response = serve => response,
+                                mut response = serve => {
+                                    response.extensions_mut().insert(id);
+                                    response
+                                },
                             }
                         })
                         .await

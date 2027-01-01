@@ -87,6 +87,7 @@ impl Pool {
             }
         }
         crate::monitor::refused();
+        crate::operations::event(None, "capacity", true, "No VM slots available".into());
         bail!(ProjectError::Capacity)
     }
 
@@ -111,6 +112,12 @@ impl Pool {
         let slot = live.slot.take();
         self.persist(unit.id, live.prefs).await?;
         crate::monitor::suspended();
+        crate::operations::event(
+            Some(unit.id),
+            "lifecycle",
+            false,
+            "Suspended to free capacity".into(),
+        );
         Ok(slot)
     }
 }
@@ -134,6 +141,7 @@ impl Drop for Registration {
 
 #[derive(Default)]
 pub(crate) struct Sample {
+    pub maximum: usize,
     pub limit: usize,
     pub running: usize,
     pub reserved: usize,
@@ -152,8 +160,10 @@ impl Pool {
         }
         sample.running = self.0.registered.load(Ordering::Relaxed);
         if let Some(c) = &self.0.capacity {
-            sample.limit = c.limit;
-            sample.reserved = c.limit - c.slots.available_permits();
+            let held = self.0.withheld.lock().await;
+            sample.maximum = c.limit;
+            sample.limit = c.limit - held.as_ref().map_or(0, |p| p.num_permits());
+            sample.reserved = sample.limit - c.slots.available_permits();
         } else {
             sample.reserved = sample.running
         }

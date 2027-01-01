@@ -62,7 +62,7 @@ struct Job {
 }
 
 #[derive(Deserialize, Serialize)]
-struct Report {
+pub(super) struct Report {
     generation: String,
     web: bool,
     jobs: Vec<Job>,
@@ -72,7 +72,7 @@ fn valid_name(name: &str) -> bool {
     crate::services::name(name) && name.len() <= 63
 }
 
-fn parse_report(bytes: &[u8]) -> Result<Report> {
+pub(super) fn parse_report(bytes: &[u8]) -> Result<Report> {
     let data: Value = serde_json::from_slice(bytes)?;
     ensure!(data.get("conflict") != Some(&Value::Bool(true)), CHANGED);
     let report: Report = serde_json::from_value(data)?;

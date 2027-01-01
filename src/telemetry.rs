@@ -168,6 +168,14 @@ pub async fn request(
     let mut response = serve.instrument(trace.span.clone()).await;
     let status = response.status();
     trace.status = Some(status);
+    #[cfg(feature = "microvm")]
+    if status.is_server_error() {
+        crate::operations::http_failure(
+            response.extensions().get::<crate::MachineId>().copied(),
+            &id,
+            format!("{method} {route} returned {}", status.as_u16()),
+        );
+    }
     trace
         .span
         .record("http.response.status_code", status.as_u16());
