@@ -55,6 +55,21 @@ pub(super) struct Grant {
     revoke: watch::Sender<()>,
 }
 
+// Sign-in happens in a top-level tab. Allow the studio to frame only this
+// static recovery message, both at launch and if an open preview expires.
+fn expired_preview(p: &Provider) -> Response {
+    let policy = format!("default-src 'none'; frame-ancestors {}", p.origin);
+    (
+        StatusCode::UNAUTHORIZED,
+        [
+            (header::CONTENT_SECURITY_POLICY, policy.as_str()),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        "Your session expired. Choose “Open app in new tab” to sign in, then come back and choose “Reload app”.",
+    )
+        .into_response()
+}
+
 pub async fn launch(
     Extension(auth): Extension<Auth>,
     State(site): State<Workspace>,
@@ -76,6 +91,9 @@ pub async fn launch(
         return Err(StatusCode::GONE);
     }
     let Some(user) = auth.user(&headers) else {
+        if headers.get("sec-fetch-dest").is_some_and(|v| v == "iframe") {
+            return Ok(expired_preview(p));
+        }
         return Ok(begin(p, Some((id, link))));
     };
     let target = match link {
@@ -302,11 +320,7 @@ fn unauthenticated(p: &Provider, s: &mut Sessions, id: MachineId, req: &Request)
     let headers = req.headers();
     let dest = headers.get("sec-fetch-dest");
     if dest.is_some_and(|v| v == "iframe") {
-        return (
-            StatusCode::UNAUTHORIZED,
-            "Your session expired. Use Open app in new tab to sign in, then reload this preview.",
-        )
-            .into_response();
+        return expired_preview(p);
     }
     if req.method() != Method::GET
         || !dest.is_some_and(|v| v == "document")

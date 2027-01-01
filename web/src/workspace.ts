@@ -197,6 +197,15 @@ export function previewURL(projectId: string, frameSrc: Host['frameSrc'], raw: s
   }
 }
 
+// A preview can outlive the studio session. Let the builder offer sign-in
+// without navigating away from the open app and any unsent chat text.
+export async function pollPreview(id: string): Promise<Runtime | null> {
+  const response = await fetch('/api/projects/' + id + '/runtime')
+  if (response.status === 401) return null
+  if (!response.ok) throw new RequestError('Could not check the app server.', response)
+  return response.json()
+}
+
 export async function projectRequest<T>(
   id: string,
   path: string,

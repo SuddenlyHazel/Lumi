@@ -49,11 +49,13 @@ test('hosted sign-in keeps a private link scoped to its owner and app', async ()
     .update(new X509Certificate(pem).publicKey.export({ type: 'spki', format: 'der' }))
     .digest('base64')
   const proxy = createServer({ key: await readFile(key), cert: pem }, (incoming, output) => {
+    // Use the authenticated identity endpoint as the app's landing page.
+    const appRoot = incoming.headers.host?.endsWith('.' + suffix) && incoming.url === '/'
     const upstream = request(
       {
         host: '127.0.0.1',
         port: oidc.port,
-        path: incoming.url,
+        path: appRoot ? '/lumi/auth/me' : incoming.url,
         method: incoming.method,
         headers: {
           ...incoming.headers,
@@ -145,20 +147,56 @@ test('hosted sign-in keeps a private link scoped to its owner and app', async ()
     const replay = await page.goto(app + '/lumi/_session?ticket=expired')
     expect(replay?.status()).toBe(401)
     expect(await page.locator('body').innerText()).toContain('Open the app from Lumi')
+
+    // Only the VM and its draft state are simulated. Navigate the real
+    // builder iframe so the browser enforces the studio's frame policy.
+    const project = studio + '/api/projects/' + id
+    await page.route(studio + '/api/status', (route) =>
+      route.fulfill({ json: { agent: { ready: true }, frameSrc: 'https://*.' + suffix } }),
+    )
+    await page.route(project + '/app', (route) =>
+      route.fulfill({ json: { ready: true, version: 1, history: [] } }),
+    )
+    await page.route(project + '/runtime', (route) =>
+      route.fulfill({ json: { state: 'active', url: app + '/', network: true, alwaysOn: false } }),
+    )
+    await page.clock.install()
     await page.goto(studio)
+    await page.getByRole('button', { name: /Private app/ }).click()
+    const preview = page.frameLocator('iframe[title="App preview"]').locator('body')
+    const reload = page.getByRole('button', { name: 'Reload app' })
+    const message = page.getByLabel('Message Lumi')
+    await expect(preview).toContainText('Alice')
+    await message.fill('Unsent question')
+    // Expire the server session without the explicit sign-out broadcast.
+    // Let the next background poll reach the real authorization middleware.
     await page.evaluate(() => fetch('/auth/logout', { method: 'POST' }))
-    const expired = await page.request.get(backend + '/lumi/auth/me', {
-      headers: {
-        Host: new URL(app).hostname,
-        'x-forwarded-proto': 'https',
-        'sec-fetch-dest': 'iframe',
-      },
-    })
-    expect(expired.status()).toBe(401)
-    expect(await expired.text()).toContain('reload this preview')
+    await page.route(project + '/runtime', (route) => route.continue(), { times: 1 })
+    const expired = page.waitForResponse(
+      (response) =>
+        response.url() === project + '/runtime' && response.request().method() === 'GET',
+    )
+    await page.clock.fastForward(15_000)
+    expect((await expired).status()).toBe(401)
+    await expect(page.getByRole('status').filter({ hasText: 'Your session expired' })).toBeVisible()
+    await expect(preview).toContainText('Alice')
+    await reload.click()
+    await expect(preview).toContainText('Open app in new tab')
+    expect(oidc.exchanges).toBe(1)
+    const opened = ctx.waitForEvent('page')
+    await page.getByRole('link', { name: 'Open app in new tab' }).click()
+    const tab = await opened
+    await expect(tab.locator('body')).toContainText('Alice')
+    await tab.close()
+    await reload.click()
+    await expect(preview).toContainText('Alice')
+    await expect(message).toHaveValue('Unsent question')
+    expect(oidc.exchanges).toBe(2)
+
+    await page.evaluate(() => fetch('/auth/logout', { method: 'POST' }))
     await page.goto(destination)
     expect(page.url()).toBe(destination)
-    expect(oidc.exchanges).toBe(2)
+    expect(oidc.exchanges).toBe(3)
     oidc.username = 'Bob'
     const other = await browser.newPage()
     const denied = await other.goto(destination)
