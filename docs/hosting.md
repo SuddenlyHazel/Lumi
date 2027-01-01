@@ -159,7 +159,11 @@ Set these variables in the environment that starts Lumi. Restart Lumi after chan
 
 ### Keep one app running or change its network access
 
-Select the status beside the project name to open **App server**. Each time you publish, Lumi applies the draft’s current network setting to the published app. The published VM follows the workspace idle timeout independently of the draft.
+Select the status beside the project name to open **App server**. Each time you publish, Lumi applies the draft’s current network setting to the published app. The first publication sleeps on the workspace idle timer, even if the draft stays awake.
+
+For the published copy, open **My drafts → Services → Published app**. Turn on **Keep running when idle** to start it immediately and whenever Lumi starts. This reserves one VM slot. Updates preserve the setting. Turning it off allows idle sleep again and keeps current connections open. Unpublishing clears the setting and closes access. You can do both here without starting the draft.
+
+Use the same dialog to [diagnose and retry a failed job](apps.md#restart-a-background-job). The web server can still work while a broker or worker is down.
 
 | Setting | When to use it |
 | --- | --- |
@@ -279,9 +283,9 @@ Each VM has 2 vCPUs and 2 GiB of guest RAM. Leave room for the host, disk cache,
 
 A draft and its published copy can both run. Forking needs a temporary second VM too. Opening another tab on the same machine shares its existing slot. Keep at least one slot free if you expect to fork a running draft.
 
-An always-on draft keeps its slot across restarts, including when you rotate a connection or a boot fails. To free the slot, open **App server** and select **Stop**. Lumi refuses a limit smaller than the number of saved always-on drafts.
+Each always-on draft and active always-on publication keeps a slot across restarts, including a failed boot. Lumi refuses a limit smaller than their combined count. Leave room for the draft when publishing an update. At capacity you can stop a draft in **App server** or turn off **Keep running when idle** for a published app and let it sleep. Unpublishing stops the published copy and frees its slot.
 
-At capacity, Lumi can suspend the least recently used idle VM early. The eligibility threshold is the idle timeout clamped to 2–60 seconds. Edits, active connections and always-on drafts prevent automatic suspension. Setting `LUMI_IDLE_SECONDS=0` also disables early suspension.
+At capacity, Lumi can suspend the least recently used idle VM early. The eligibility threshold is the idle timeout clamped to 2–60 seconds. Edits, active connections and always-on VMs prevent automatic suspension. Setting `LUMI_IDLE_SECONDS=0` also disables early suspension.
 
 When all slots are busy, the browser gets HTTP 503 with `Retry-After`. Wait for an edit or connection to finish, or stop an unused machine in **App server**. A raw TCP client needs to reconnect. A UDP sender must tolerate lost packets.
 

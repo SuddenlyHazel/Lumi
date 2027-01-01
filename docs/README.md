@@ -99,4 +99,4 @@ By default, Lumi puts the VM to sleep after 15&nbsp;minutes of inactivity. Lumi 
 
 An incoming TCP connection or UDP datagram can [wake a sleeping VM](networking.md#wake-up-and-suspension). Select **Stop** in **App server** to prevent other apps from waking the draft. Lumi discards traffic sent while the receiver is stopped.
 
-To run scheduled jobs between visits, select the status beside the project name and enable **Keep running when idle**. Keep the Lumi service running. Selecting **Suspend** or **Stop** in **App server** turns that setting off.
+To run jobs in a draft between visits, select the status beside the project name and enable **Keep running when idle**. Keep the Lumi service running. Selecting **Suspend** or **Stop** in **App server** turns that setting off. For the published copy, set **Keep running when idle** separately under **My drafts → Services → Published app**. You can also [check background jobs](apps.md#restart-a-background-job) there.
