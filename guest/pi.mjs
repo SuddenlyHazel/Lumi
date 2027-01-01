@@ -41,7 +41,11 @@ for any app. The built-in runtime exposes await lumi.auth.me(). Use the project-
 Custom backends get X-Lumi-User-Id from Lumi for signed-in requests. Local mode has no sign-in.
 For a custom backend use lumi.json, e.g. {"start":"python server.py","jobs":["python worker.py"]}.
 Listen on 0.0.0.0:8080. Jobs are optional. Use "hmr":true for hot reload.
-Lumi manages these processes. See /data/lumi-server.log. Browser requests are same-origin,
+String jobs run once per app start. Only supervise a long-running foreground service,
+e.g. {"jobs":[{"name":"broker","command":"./broker","restart":"always","tcpExport":"mqtt"}]}.
+Use a unique lowercase job name. Optional tcpExport names a declared TCP export that must
+listen within 20 seconds to publish. Jobs pause during sleep. Suggest Keep running when idle
+separately for drafts and published apps. See /data/lumi-server.log. Browser requests are same-origin,
 including WebSockets. Bundle client libraries locally. Make external calls from the backend.
 The test browser simulates a signed-in user and uses temporary built-in storage.
 Use discover_services to find TCP and UDP services in this owner's other drafts.

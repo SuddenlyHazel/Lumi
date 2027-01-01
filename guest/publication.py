@@ -67,7 +67,7 @@ def _install(head, bundle, previous):
     try:
         project.git("restore", "--source", head, "--worktree", "--staged", "--", ".")
         with project.dependencies(base, head, publishing=True):
-            project.refresh()
+            project.refresh("publish")
             project.git("update-ref", "HEAD", head, base)
     except Exception:
         project.git("reset", "--hard", base)

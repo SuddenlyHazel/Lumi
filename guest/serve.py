@@ -8,6 +8,7 @@ import mimetypes
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import signal
 import socket
@@ -17,6 +18,9 @@ import sys
 import time
 from urllib.parse import unquote, urlsplit
 import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import supervision
 
 ROOT = Path("/workspace")
 DATA = Path("/data")
@@ -207,11 +211,9 @@ def configuration():
     if not isinstance(config, dict):
         raise ValueError("lumi.json must be an object")
     start = config.get("start")
-    jobs = config.get("jobs", [])
     if start is not None and (not isinstance(start, str) or not start.strip()):
         raise ValueError("lumi.json start must be a nonempty command")
-    if not isinstance(jobs, list) or not all(isinstance(j, str) and j.strip() for j in jobs):
-        raise ValueError("lumi.json jobs must be an array of commands")
+    supervision.validate(config)
     return config
 
 
@@ -231,49 +233,70 @@ def signature(config):
 
 
 def serve(config):
-    """One process group contains this supervisor, the app and its jobs."""
     env = dict(os.environ, PORT=str(PORT), HOST="0.0.0.0", LUMI_DATA_DIR=str(DATA))
-    children = []
-    static = None
-
-    def launch(command):
-        return subprocess.Popen(command, cwd=ROOT, shell=True, env=env, stdin=subprocess.DEVNULL)
+    jobs = supervision.Supervisor(config, env)
+    static = backend = None
+    stopping = False
 
     def terminate(*_):
-        raise SystemExit(0)
+        nonlocal stopping
+        stopping = True
 
     signal.signal(signal.SIGTERM, terminate)
-    try:
-        if config.get("start"):
-            backend = launch(config["start"])
-            children.append(backend)
-        else:
-            backend = None
-            static = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
-            static.timeout = 0.5
-        for job in config.get("jobs", []):
-            children.append(launch(job))
-        while True:
-            for child in children.copy():
-                if child.poll() is not None:
-                    children.remove(child)
-                    if child is backend:
-                        raise RuntimeError(f"App server exited ({child.returncode})")
-                    print(f"Background process {child.pid} exited ({child.returncode})", flush=True)
-            if static:
-                static.handle_request()
+    endpoint = CONTROL / "services.sock"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as control:
+        endpoint.unlink(missing_ok=True)
+        control.bind(str(endpoint))
+        control.listen(4)
+        readers = [control]
+        try:
+            if config.get("start"):
+                backend = subprocess.Popen(config["start"], cwd=ROOT, shell=True, env=env,
+                                           stdin=subprocess.DEVNULL)
             else:
-                time.sleep(0.3)
-    finally:
-        if static:
-            static.server_close()
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        os.killpg(os.getpid(), signal.SIGTERM)
-        for child in children:
-            try:
-                child.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                child.kill()
+                static = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+                static.timeout = 0
+                readers.append(static)
+            for job in jobs.jobs:
+                job.start(time.monotonic())
+            check = 0
+            while not stopping:
+                if backend and backend.poll() is not None:
+                    raise RuntimeError(f"App server exited ({backend.returncode})")
+                if time.monotonic() >= check:
+                    jobs.tick()
+                    check = time.monotonic() + 0.25
+                readable, _, _ = select.select(readers, [], [], 0.25)
+                if control in readable:
+                    with control.accept()[0] as client:
+                        try:
+                            client.settimeout(0.1)
+                            request = json.loads(client.recv(512))
+                            response = jobs.snapshot(request, PORT)
+                            client.sendall(json.dumps(response, separators=(",", ":")).encode())
+                        except (OSError, ValueError, RecursionError):
+                            pass
+                if static in readable:
+                    static.handle_request()
+        finally:
+            if static:
+                static.server_close()
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            os.killpg(os.getpid(), signal.SIGTERM)
+            jobs.close()
+            if backend:
+                try:
+                    backend.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    backend.kill()
+
+
+def publish_ready():
+    try:
+        report = supervision.query(CONTROL / "services.sock")
+        return all(not job["port"] or job["state"] == "listening" for job in report["jobs"])
+    except (OSError, ValueError):
+        return False
 
 
 def identity(pid):
@@ -345,10 +368,11 @@ def control(action):
     tmp = state_file.with_suffix(".tmp")
     tmp.write_text(json.dumps({"pid": proc.pid, "identity": identity(proc.pid), "signature": digest}))
     tmp.replace(state_file)
-    for _ in range(200):
+    deadline = time.monotonic() + supervision.STARTUP
+    while time.monotonic() < deadline:
         if proc.poll() is not None:
             break
-        if ready():
+        if ready() and (action != "publish" or publish_ready()):
             return 0
         time.sleep(0.1)
     if proc.poll() is None:
@@ -362,7 +386,10 @@ def main(action):
         if os.getpgrp() != os.getpid():
             os.setpgid(0, 0)
         serve(configuration())
-    elif action in ("start", "status", "stop", "restart", "refresh"):
+    elif action == "services":
+        retry = json.loads(sys.argv[2]) if len(sys.argv) == 3 else None
+        print(json.dumps(supervision.query(CONTROL / "services.sock", retry), separators=(",", ":")))
+    elif action in ("start", "status", "stop", "restart", "refresh", "publish"):
         CONTROL.mkdir(mode=0o700, exist_ok=True)
         with (CONTROL / "lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -373,6 +400,6 @@ def main(action):
 
 if __name__ == "__main__":
     try:
-        sys.exit(main(sys.argv[1] if len(sys.argv) == 2 else ""))
+        sys.exit(main(sys.argv[1] if len(sys.argv) >= 2 else ""))
     except (OSError, RuntimeError, ValueError) as error:
         sys.exit(str(error))

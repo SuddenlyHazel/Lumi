@@ -147,6 +147,7 @@ fn exec(rt: &EmbeddedRuntime, name: &str, cmd: Vec<String>) -> Result<Vec<u8>> {
 const RESIDENT_MODULES: &[(&str, &[u8])] = &[
     ("network.py", include_bytes!("../guest/network.py")),
     ("publication.py", include_bytes!("../guest/publication.py")),
+    ("supervision.py", include_bytes!("../guest/supervision.py")),
     ("serve.py", include_bytes!("../guest/serve.py")),
 ];
 
@@ -606,6 +607,7 @@ mod tests {
             "network.py",
             "publication.py",
             "serve.py",
+            "supervision.py",
         ] {
             let old = |file: &str| {
                 if file == stale {
