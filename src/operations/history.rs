@@ -93,7 +93,31 @@ fn number(v: &Value) -> f64 {
     v.as_f64().unwrap_or_default()
 }
 
-fn violations(board: &Value, settings: &Thresholds) -> HashMap<String, (Option<String>, String)> {
+#[derive(Default)]
+struct Streak {
+    count: u8,
+    boot: Option<String>,
+    last_report: Option<i64>,
+}
+
+struct Issue {
+    vm: Option<String>,
+    message: String,
+    // Only supervisor issues depend on the slower guest sampling clock.
+    report: Option<(String, i64)>,
+}
+
+impl Issue {
+    fn host(message: String) -> Self {
+        Self {
+            vm: None,
+            message,
+            report: None,
+        }
+    }
+}
+
+fn violations(board: &Value, settings: &Thresholds) -> HashMap<String, Issue> {
     let mut issues = HashMap::new();
     let host = &board["host"];
     for (name, value, limit) in [
@@ -112,24 +136,40 @@ fn violations(board: &Value, settings: &Thresholds) -> HashMap<String, (Option<S
         if value >= limit as f64 {
             issues.insert(
                 name.to_owned(),
-                (None, format!("Host {name} at or above {limit}%")),
+                Issue::host(format!("Host {name} at or above {limit}%")),
             );
         }
     }
     if board["limit"] != 0 && board["reserved"] == board["limit"] {
-        issues.insert("capacity".into(), (None, "All machine slots in use".into()));
+        issues.insert(
+            "capacity".into(),
+            Issue::host("All machine slots in use".into()),
+        );
     }
     for app in board["machines"].as_array().unwrap() {
         let id = app["id"].as_str().unwrap();
-        let mut issue = |key: &str, message: &str| {
+        let mut issue = |key: &str, message: &str, guest: bool| {
+            let report = if guest {
+                let (Some(boot), Some(at)) = (app["boot"].as_str(), app["guest"]["at"].as_i64())
+                else {
+                    return;
+                };
+                Some((boot.to_owned(), at))
+            } else {
+                None
+            };
             issues.insert(
                 format!("{id}/{key}"),
-                (Some(id.to_owned()), message.to_owned()),
+                Issue {
+                    vm: Some(id.to_owned()),
+                    message: message.to_owned(),
+                    report,
+                },
             );
         };
         let report = &app["guest"]["report"];
         if report["web"] == false || app["guest"].is_object() && report.is_null() {
-            issue("web", "Web service unavailable");
+            issue("web", "Web service unavailable", true);
         }
         if let Some(jobs) = report["jobs"].as_array() {
             for job in jobs {
@@ -138,21 +178,22 @@ fn violations(board: &Value, settings: &Thresholds) -> HashMap<String, (Option<S
                     issue(
                         &format!("job/{name}"),
                         &format!("{name} is {}", job["state"].as_str().unwrap()),
+                        true,
                     );
                 }
             }
         }
         if app["always"] == true && app["state"] == "stopped" {
-            issue("offline", "Always-on machine stopped");
+            issue("offline", "Always-on machine stopped", false);
         }
         if app["forwards"]
             .as_array()
             .is_some_and(|ports| ports.iter().any(|p| p["listening"] == false))
         {
-            issue("port", "Host port unavailable");
+            issue("port", "Host port unavailable", false);
         }
         if app["error"].is_string() {
-            issue("network", "Network connection failed");
+            issue("network", "Network connection failed", false);
         }
     }
     issues
@@ -161,7 +202,7 @@ fn violations(board: &Value, settings: &Thresholds) -> HashMap<String, (Option<S
 // Require three readings. Keep incidents open across restarts until a fresh
 // observation clears them. Each transition is also part of the event journal.
 #[derive(Default)]
-pub(super) struct Alerts(HashMap<String, u8>);
+pub(super) struct Alerts(HashMap<String, Streak>);
 
 impl Alerts {
     pub(super) fn update(
@@ -211,10 +252,29 @@ impl Alerts {
                 db.execute("INSERT INTO ops_events(at,vm,component,level,message) VALUES(?1,?2,'alert','info',?3)",params![at,vm,format!("Resolved · {message}")])?;
             }
         }
-        for (key, (vm, message)) in issues {
-            let n = self.0.entry(key.clone()).or_default();
-            *n = n.saturating_add(1);
-            if *n < 3 || active.contains_key(&key) {
+        for (
+            key,
+            Issue {
+                vm,
+                message,
+                report,
+            },
+        ) in issues
+        {
+            let streak = self.0.entry(key.clone()).or_default();
+            if let Some((boot, stamp)) = report {
+                if streak.boot.as_ref() != Some(&boot) {
+                    *streak = Streak {
+                        boot: Some(boot),
+                        ..Default::default()
+                    };
+                }
+                if streak.last_report.replace(stamp) == Some(stamp) {
+                    continue;
+                }
+            }
+            streak.count = streak.count.saturating_add(1);
+            if streak.count < 3 || active.contains_key(&key) {
                 continue;
             }
             db.execute(
@@ -311,32 +371,36 @@ mod tests {
             disk: 90,
         };
         let mut board = json!({"host":{"cpu":91,"size":100,"free":1},"limit":1,"reserved":1,"machines":[
-            {"id":"machine","state":"active","guest":{"report":{"web":true,"jobs":[{"name":"job","state":"failed"}]}}}
+            {"id":"machine","state":"active","boot":"a","guest":{"at":1,"report":{"web":true,"jobs":[{"name":"job","state":"failed"}]}}}
         ]});
         let mut alerts = Alerts::default();
         for at in 1..=2 {
             assert!(alerts.update(&db, at, &board, &settings)?.is_empty())
         }
-        assert_eq!(alerts.update(&db, 3, &board, &settings)?.len(), 4);
+        assert_eq!(alerts.update(&db, 3, &board, &settings)?.len(), 3);
+        // The host has three samples, but the failed job has only one.
+        board["machines"][0]["guest"]["at"] = json!(21);
+        assert_eq!(alerts.update(&db, 21, &board, &settings)?.len(), 3);
+        board["machines"][0]["guest"]["at"] = json!(41);
+        assert_eq!(alerts.update(&db, 41, &board, &settings)?.len(), 4);
         // Rebuild from persisted incidents. A busy VM is not a recovery.
         alerts = Alerts::default();
         board["machines"][0] = json!({"id":"machine","state":"busy"});
-        assert_eq!(alerts.update(&db, 4, &board, &settings)?.len(), 4);
+        assert_eq!(alerts.update(&db, 42, &board, &settings)?.len(), 4);
         let ok = json!({"host":{"cpu":20,"free":80,"size":100},"limit":0,"machines":[]});
-        assert!(alerts.update(&db, 5, &ok, &settings)?.is_empty());
+        assert!(alerts.update(&db, 43, &ok, &settings)?.is_empty());
         assert_eq!(
             db.query_row("SELECT count(*) FROM ops_events", [], |r| r
                 .get::<_, i64>(0))?,
             8
         );
-        for at in 6..=8 {
+        for at in 44..=46 {
             alerts.update(&db, at, &board, &settings)?;
         }
         assert_eq!(
-            db.query_row("SELECT count(*) FROM ops_alerts WHERE since=8", [], |r| r
-                .get::<_, i64>(
-                0
-            ))?,
+            db.query_row("SELECT count(*) FROM ops_alerts WHERE since=46", [], |r| {
+                r.get::<_, i64>(0)
+            })?,
             3
         );
         Ok(())

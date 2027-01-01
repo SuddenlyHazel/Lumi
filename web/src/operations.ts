@@ -119,9 +119,10 @@ export function health(m: Machine) {
   return 'healthy'
 }
 
-export async function submit<T>(path: string, data: object): Promise<T> {
+export async function submit<T>(path: string, data: object, signal?: AbortSignal): Promise<T> {
   const response = await fetch('/api/operations/' + path, {
     method: 'POST',
+    signal,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(data),
   })

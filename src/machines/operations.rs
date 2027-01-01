@@ -40,8 +40,28 @@ fn inspection(data: &[u8]) -> Result<Value> {
     Ok(json!(info))
 }
 
-async fn observe(root: &Path, unit: &Unit, op: Operation) -> Result<Vec<u8>> {
-    tokio::time::timeout(Duration::from_secs(5), invoke(root, unit.id, op, None)).await?
+const UNAVAILABLE: ProjectError =
+    ProjectError::Unavailable("The machine is busy, stopped or has restarted.");
+
+/// Snapshot the boot, then release the lifecycle lock before any worker I/O.
+/// Never queue behind a change, pin the guest, or apply a late reply to a new boot.
+async fn observe<S, T>(
+    state: &Mutex<S>,
+    boot: fn(&S) -> Option<uuid::Uuid>,
+    read: impl Future<Output = Result<T>>,
+) -> Result<(tokio::sync::MutexGuard<'_, S>, T)> {
+    let expected = {
+        let live = state.try_lock().context(UNAVAILABLE)?;
+        boot(&live).context(UNAVAILABLE)?
+    };
+    let data = tokio::time::timeout(Duration::from_secs(5), read).await??;
+    let live = state.try_lock().context(UNAVAILABLE)?;
+    ensure!(boot(&live) == Some(expected), UNAVAILABLE);
+    Ok((live, data))
+}
+
+fn current_boot(live: &Live) -> Option<uuid::Uuid> {
+    live.running.as_ref().map(|running| running.boot_id)
 }
 
 impl Pool {
@@ -52,16 +72,13 @@ impl Pool {
         let units: Vec<_> = self.0.units.lock().await.values().cloned().collect();
         stream::iter(units)
             .for_each_concurrent(4, |unit| async move {
-                let Ok(mut live) = unit.state.try_lock() else {
-                    return;
+                let read = async {
+                    let bytes = invoke(root, unit.id, Operation::Inspect, None).await?;
+                    inspection(&bytes)
                 };
-                let Some(running) = live.running.as_mut() else {
-                    return;
-                };
-                let result = observe(root, &unit, Operation::Inspect)
-                    .await
-                    .and_then(|bytes| inspection(&bytes));
-                if let Ok(mut data) = result {
+                if let Ok((mut live, mut data)) = observe(&unit.state, current_boot, read).await
+                    && let Some(running) = live.running.as_mut()
+                {
                     data["at"] = json!(crate::operations::now());
                     running.inspection = Some((Instant::now(), data));
                 }
@@ -70,8 +87,6 @@ impl Pool {
     }
 
     pub(crate) async fn guest_logs(&self, id: MachineId) -> Result<Value> {
-        let unavailable =
-            ProjectError::Unavailable("Logs require an already running, available machine.");
         let unit = self
             .0
             .units
@@ -79,13 +94,12 @@ impl Pool {
             .await
             .get(&id)
             .cloned()
-            .context(unavailable)?;
-        let live = unit.state.try_lock().context(unavailable)?;
-        ensure!(live.running.is_some(), unavailable);
-        let bytes = observe(
-            self.0.root.get().context(unavailable)?,
-            &unit,
-            Operation::Logs,
+            .context(UNAVAILABLE)?;
+        let root = self.0.root.get().context(UNAVAILABLE)?;
+        let (_, bytes) = observe(
+            &unit.state,
+            current_boot,
+            invoke(root, id, Operation::Logs, None),
         )
         .await?;
         let data: Value = serde_json::from_slice(&bytes)?;
@@ -246,6 +260,26 @@ impl Pool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn slow_inspection_releases_the_lock_and_discards_a_late_reply() {
+        let state = Mutex::new(Some(uuid::Uuid::new_v4()));
+        let result = observe(&state, |id| *id, async {
+            let mut live = state
+                .try_lock()
+                .expect("traffic and restarts must be able to proceed");
+            *live = Some(uuid::Uuid::new_v4());
+            Ok("old boot")
+        })
+        .await;
+        assert!(result.is_err());
+        *state.lock().await = None;
+        let result: Result<(_, ())> = observe(&state, |id| *id, async {
+            panic!("must not inspect a stopped guest")
+        })
+        .await;
+        assert!(result.is_err());
+    }
 
     #[tokio::test]
     async fn held_capacity_cannot_displace_an_existing_slot() -> Result<()> {

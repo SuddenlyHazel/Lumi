@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte'
+  import { onDestroy, onMount } from 'svelte'
   import { ArrowLeft, ArrowUpRight, Bell, ChevronRight, RefreshCw, X } from '@lucide/svelte'
   import { request } from './workspace'
   import {
@@ -121,15 +121,37 @@
       pending = false
     }
   }
-  async function readOutput(id: string, deployment?: string) {
+  let outputRequest: AbortController | undefined
+  let outputSource = $state('')
+  let outputError = $state('')
+  function clearOutput() {
+    outputRequest?.abort()
+    outputRequest = undefined
     output = undefined
     outputSearch = ''
-    actionError = ''
+    outputSource = ''
+    outputError = ''
+  }
+  onDestroy(clearOutput)
+
+  async function readOutput(id: string, deployment?: string) {
+    clearOutput()
+    const request = new AbortController()
+    outputRequest = request
+    const m = machines.find((m) => m.id === id)
+    outputSource =
+      (m ? m.title + ' · ' + role(m) : id) +
+      (deployment ? ' · Deployment ' + deployment : ' · Guest logs')
     logDialog.showModal()
     try {
-      output = await submit('output/' + id, { deployment })
+      const result = await submit<Record<string, string | null>>(
+        'output/' + id,
+        { deployment },
+        request.signal,
+      )
+      if (!request.signal.aborted && logDialog.open) output = result
     } catch (e) {
-      actionError = (e as Error).message
+      if (!request.signal.aborted && logDialog.open) outputError = (e as Error).message
     }
   }
 
@@ -616,7 +638,8 @@
       <p>
         Host thresholds are CPU {board.thresholds.cpu}%, memory {board.thresholds.memory}% and disk {board
           .thresholds.disk}%. Lumi also checks capacity, web and job failures, network errors and
-        forwarded ports. Alerts open after three consecutive readings.
+        forwarded ports. Alerts open after three consecutive readings. Service failures need three
+        separate guest reports.
       </p>
       {#if 'Notification' in window}
         <div class="tools">
@@ -759,11 +782,18 @@
     </div>
   </form>
 </dialog>
-<dialog class="ops output" bind:this={logDialog} onclose={() => (output = undefined)}>
+<dialog
+  class="ops output"
+  bind:this={logDialog}
+  onclose={() => {
+    if (!logDialog.open) clearOutput()
+  }}
+>
   <div class="row">
     <h2>Private output</h2>
     <button aria-label="Close output" onclick={() => logDialog.close()}><X size={18} /></button>
   </div>
+  <strong>{outputSource}</strong>
   <p>Access is recorded. Output can contain sensitive information.</p>
   <input
     type="search"
@@ -771,7 +801,7 @@
     bind:value={outputSearch}
     placeholder="Filter lines"
   />
-  {#if actionError}<p role="alert">{actionError}</p>
+  {#if outputError}<p role="alert">{outputError}</p>
   {:else if output}
     {#each Object.entries(output) as [key, text]}
       <h3>{key}</h3>
