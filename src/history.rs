@@ -21,7 +21,7 @@ impl Workspace {
     ) -> Result<Project> {
         let mut db = self.connect()?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let (brief, version, accepted, ready): (String, i64, String, bool) = tx
+        let (mut brief, version, accepted, ready): (Brief, i64, String, bool) = tx
             .query_row(
                 "SELECT d.body, v.version, v.commit_id, a.state ->> '$.ready'
                  FROM drafts d JOIN apps a ON a.project=d.id
@@ -40,7 +40,6 @@ impl Workspace {
             commit == accepted,
             ProjectError::Conflict("The copied Git commit differs from the saved version.")
         );
-        let mut brief: Brief = serde_json::from_str(&brief)?;
         let summary = format!("Forked from {} (version {version})", brief.title);
         brief.title = format!("Fork of {}", brief.title)
             .chars()
@@ -56,7 +55,7 @@ impl Workspace {
         };
         tx.execute(
             "INSERT INTO apps(project,state) VALUES (?1,?2)",
-            params![dest, serde_json::to_string(&app)?],
+            params![dest, app],
         )?;
         tx.execute(
             "INSERT INTO app_versions(project,version,revision,commit_id,summary,services)
@@ -76,13 +75,12 @@ impl Workspace {
              FROM apps a LEFT JOIN app_versions v ON v.project=a.project
              WHERE a.project=?1 ORDER BY v.version DESC LIMIT 1",
                 [id],
-                |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get::<_, App>(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let Some((state, version, commit)) = row else {
+        let Some((mut app, version, commit)) = row else {
             return Ok(App::default());
         };
-        let mut app: App = serde_json::from_str(&state)?;
         app.version = version;
         app.commit = commit;
         Ok(app)
@@ -106,14 +104,7 @@ impl Workspace {
             "SELECT version, commit_id, created, summary
              FROM app_versions WHERE project=?1 ORDER BY version DESC",
         )?;
-        let rows = query.query_map([id], |row| {
-            Ok(Version {
-                version: row.get(0)?,
-                commit: row.get(1)?,
-                created: row.get(2)?,
-                summary: row.get(3)?,
-            })
-        })?;
+        let rows = query.query_map([id], Version::try_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -140,12 +131,8 @@ impl Workspace {
                 'summary', summary, 'activity', json(activity))
              FROM app_turns WHERE project=?1 ORDER BY revision DESC LIMIT ?2",
         )?;
-        let mut rows = query.query(params![id, i64::try_from(limit)?])?;
-        let mut events = Vec::new();
-        while let Some(row) = rows.next()? {
-            events.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
-        }
-        Ok(events)
+        let rows = query.query_map(params![id, i64::try_from(limit)?], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Accept a guest result only if its revision and starting commit still match.
@@ -214,19 +201,18 @@ impl Workspace {
                     project.revision,
                     head,
                     evidence.summary,
-                    serde_json::to_string(&evidence.services)?,
+                    evidence.services,
                 ],
             )?;
         }
         // Read the accepted version inside this transaction. A chat-only
         // turn cannot substitute a different set of exports in its receipt.
         if !evidence.port_requests.is_empty() {
-            let raw: String = tx.query_row(
+            let config: crate::services::Config = tx.query_row(
                 "SELECT services FROM network_machines WHERE vm=?1 AND NOT published",
                 [id],
                 |row| row.get(0),
             )?;
-            let config = serde_json::from_str(&raw)?;
             for request in evidence.port_requests {
                 if request.matches(&config) {
                     request.insert(&tx, id)?;
@@ -248,7 +234,7 @@ impl Workspace {
         tx.execute(
             "INSERT INTO apps(project,state) VALUES(?1,?2)
              ON CONFLICT(project) DO UPDATE SET state=excluded.state",
-            params![id, serde_json::to_string(&app)?],
+            params![id, &*app],
         )?;
         tx.commit()?;
         app.version = after;

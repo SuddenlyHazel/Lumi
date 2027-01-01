@@ -3,7 +3,7 @@
 use super::*;
 use serde_json::{Value, json};
 
-#[derive(Debug, Serialize, PartialEq)]
+#[derive(Debug, Serialize, PartialEq, FromRow)]
 #[serde(rename_all = "camelCase")]
 pub struct Publication {
     pub id: MachineId,
@@ -16,25 +16,13 @@ pub struct Publication {
     pub(crate) release_commit: String,
 }
 
-fn publication(row: &rusqlite::Row<'_>) -> rusqlite::Result<Publication> {
-    let id = row.get(0)?;
-    Ok(Publication {
-        id,
-        title: row.get(1)?,
-        version: row.get(2)?,
-        published_at: row.get(3)?,
-        active: row.get(4)?,
-        release_commit: row.get(5)?,
-    })
-}
-
 impl Workspace {
     /// The owner can reopen an offline publication at its original address.
     pub fn publication(&self, project: MachineId) -> Result<Option<Publication>> {
         Ok(self.connect()?.query_row(
             "SELECT id, title, version, published_at, active, release_commit FROM publications WHERE project=?1",
             [project],
-            publication,
+            Publication::try_from_row,
         ).optional()?)
     }
 
@@ -43,7 +31,7 @@ impl Workspace {
         let mut query = db.prepare(
             "SELECT id, title, version, published_at, active, release_commit FROM publications WHERE active=1",
         )?;
-        let rows = query.query_map([], publication)?;
+        let rows = query.query_map([], Publication::try_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -125,7 +113,7 @@ impl Workspace {
                     release_commit,
                     network
                 ],
-                publication,
+                Publication::try_from_row,
             )
             .optional()?
             .context(crate::project_error::ProjectError::Conflict(
@@ -146,7 +134,7 @@ impl Workspace {
                WHERE d.id=?1 AND d.revision=?2 AND o.user_id=?3
              ) RETURNING id, title, version, published_at, active, release_commit",
                 params![project, revision, owner],
-                publication,
+                Publication::try_from_row,
             )
             .optional()?
             .context(crate::project_error::ProjectError::Conflict(

@@ -24,10 +24,9 @@ fn verify_object(oid: &str, kind: &str, bytes: &[u8]) -> Result<()> {
         "Invalid Git object type"
     );
     ensure!(bytes.len() <= MAX_OBJECT, "Git object is too large");
-    let mut digest = gix_hash::hasher(gix_hash::Kind::Sha1);
-    digest.update(format!("{kind} {}\0", bytes.len()).as_bytes());
-    digest.update(bytes);
-    ensure!(digest.try_finalize()? == oid, "Git object ID mismatch");
+    let kind = gix_object::Kind::from_bytes(kind.as_bytes())?;
+    let actual = gix_object::compute_hash(gix_hash::Kind::Sha1, kind, bytes)?;
+    ensure!(actual == oid, "Git object ID mismatch");
     Ok(())
 }
 

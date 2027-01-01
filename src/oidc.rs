@@ -39,6 +39,8 @@ pub struct Pending {
     verifier: PkceCodeVerifier,
 }
 
+/// Public profile returned by the studio session endpoint.
+#[derive(Clone, serde::Serialize)]
 pub struct Identity {
     pub id: String,
     pub name: String,
@@ -286,9 +288,12 @@ mod tests {
             "email": "ada@example.org", "email_verified": true
         });
         let original = oidc.identity(&tokens(claims.clone(), KEY)?, &nonce)?;
-        assert_eq!(original.name, "Ada");
-        assert_eq!(original.username.as_deref(), Some("ada"));
-        assert_eq!(original.email.as_deref(), Some("ada@example.org"));
+        assert_eq!(
+            json!(original),
+            json!({
+                "id": original.id, "name": "Ada", "username": "ada", "email": "ada@example.org"
+            })
+        );
         assert!(
             oidc.identity(&tokens(claims.clone(), "wrong")?, &nonce)
                 .is_err()

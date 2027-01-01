@@ -1,6 +1,7 @@
 //! Meter accepted OpenAI streams independently of project edits. The host alone
 //! supplies the actor, project, model, rates and provider response.
 use crate::prelude::*;
+use rusqlite_from_row::FromRow;
 use std::collections::BTreeMap;
 
 #[cfg(feature = "microvm")]
@@ -366,7 +367,7 @@ mod write {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy, derive_more::AddAssign, FromRow)]
 struct Totals {
     requests: i64,
     missing: i64,
@@ -380,18 +381,6 @@ struct Totals {
 }
 
 impl Totals {
-    fn add(&mut self, other: &Self) {
-        self.requests += other.requests;
-        self.missing += other.missing;
-        self.unpriced += other.unpriced;
-        self.input += other.input;
-        self.cached += other.cached;
-        self.written += other.written;
-        self.output += other.output;
-        self.reasoning += other.reasoning;
-        self.usd += other.usd;
-    }
-
     fn json(&self) -> Value {
         let priced = self.requests > self.unpriced + self.missing || self.requests == 0;
         json!({
@@ -412,11 +401,11 @@ struct Periods {
 }
 
 impl Periods {
-    fn add(&mut self, usage: &Totals, current: bool) {
+    fn add(&mut self, usage: Totals, current: bool) {
         if current {
-            self.month.add(usage);
+            self.month += usage;
         }
-        self.all.add(usage);
+        self.all += usage;
     }
 }
 
@@ -425,12 +414,13 @@ pub async fn summary(site: Workspace, user_id: String) -> Result<Value> {
         let db = site.connect()?;
         let month_start: String = db.query_row("SELECT date('now', 'start of month')", [], |r| r.get(0))?;
         let mut query = db.prepare(
-            "SELECT m.project, coalesce(d.body ->> '$.title', 'Deleted project'),
+            "SELECT m.project, coalesce(d.body ->> '$.title', 'Deleted project') AS title,
                 m.started >= unixepoch(?2) AS current_month,
-                count(*), count(*) - count(input_tokens), count(input_tokens) - count(estimated_usd),
-                coalesce(sum(input_tokens), 0), coalesce(sum(cached_tokens), 0),
-                coalesce(sum(cache_write_tokens), 0), coalesce(sum(output_tokens), 0),
-                coalesce(sum(reasoning_tokens), 0), coalesce(sum(estimated_usd), 0.0)
+                count(*) AS requests, count(*) - count(input_tokens) AS missing,
+                count(input_tokens) - count(estimated_usd) AS unpriced,
+                coalesce(sum(input_tokens), 0) AS input, coalesce(sum(cached_tokens), 0) AS cached,
+                coalesce(sum(cache_write_tokens), 0) AS written, coalesce(sum(output_tokens), 0) AS output,
+                coalesce(sum(reasoning_tokens), 0) AS reasoning, coalesce(sum(estimated_usd), 0.0) AS usd
              FROM model_usage m LEFT JOIN drafts d ON d.id=m.project
              WHERE m.user_id=?1 GROUP BY m.project, current_month"
         )?;
@@ -438,14 +428,10 @@ pub async fn summary(site: Workspace, user_id: String) -> Result<Value> {
         let mut user = Periods::default();
         let mut projects = BTreeMap::<(String, String), Periods>::new();
         while let Some(row) = rows.next()? {
-            let current = row.get(2)?;
-            let totals = Totals {
-                requests: row.get(3)?, missing: row.get(4)?, unpriced: row.get(5)?,
-                input: row.get(6)?, cached: row.get(7)?, written: row.get(8)?,
-                output: row.get(9)?, reasoning: row.get(10)?, usd: row.get(11)?,
-            };
-            user.add(&totals, current);
-            projects.entry((row.get(1)?, row.get(0)?)).or_default().add(&totals, current);
+            let current = row.get("current_month")?;
+            let totals = Totals::try_from_row(row)?;
+            user.add(totals, current);
+            projects.entry((row.get("title")?, row.get("project")?)).or_default().add(totals, current);
         }
         let projects: Vec<_> = projects.into_iter().map(|((title,id),p)| {
             json!({"id":id,"title":title,"month":p.month.json(),"allTime":p.all.json()})

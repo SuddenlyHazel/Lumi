@@ -10,6 +10,8 @@ The studio is the browser interface for chat and the live preview. The preview a
 
 Lumi assigns each app a local address. The host uses that address to route page requests and WebSocket connections to the right VM. Inside the VM, the [built-in server or your own backend](apps.md#run-a-custom-server) listens on port `8080`.
 
+See [what can run in a VM](apps.md#what-can-run-in-a-vm) for the included tools, build limits and examples of running a Rust backend or an MQTT broker.
+
 Your apps can [offer services to each other](networking.md) over TCP and UDP. For example, your dashboard can ask your task list for a live count. The host uses Iroh to authenticate the machines and keeps their private keys outside the VMs. Traffic between apps stays on the host. The operator can also [forward a published service](hosting.md#forward-a-published-service) to a host port for a device or proxy. These connections bypass Lumi sign-in.
 
 ## Who can open a project

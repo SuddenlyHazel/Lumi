@@ -28,11 +28,12 @@ use std::{
 use tokio::{
     io::AsyncWriteExt,
     net::TcpStream,
-    sync::{Mutex, Semaphore, watch},
+    sync::{Mutex, Semaphore},
     time::sleep,
 };
+use tokio_util::sync::{CancellationToken, DropGuard};
 use transport::Endpoint;
-pub(crate) use transport::{MAX_UDP, RelaySocket, UDP_IDLE};
+pub(crate) use transport::{MAX_UDP, RelaySocket, UDP_IDLE, udp_frames};
 
 /// One machine's host state. Only live attachments and pending dials keep
 /// the endpoint alive. Counters survive suspension until the host exits.
@@ -123,12 +124,12 @@ impl Node {
 }
 
 /// Live handles for a single set of accepted routes. Only the lifecycle
-/// owner holds the sender, so disconnect also revokes outstanding dials.
+/// owner holds the guard, so disconnect also revokes outstanding dials.
 pub(crate) struct Link {
     pub(crate) config: Config,
     pub(crate) route: Route,
     endpoint: Arc<Endpoint>,
-    lifetime: watch::Sender<bool>,
+    lifetime: DropGuard,
 }
 
 impl Link {
@@ -143,29 +144,28 @@ impl Link {
     ) -> Result<Self> {
         let endpoint = node.endpoint(site, id).await?;
         route.configure(&config).await?;
-        let (lifetime, _) = watch::channel(true);
         Ok(Self {
             config,
             route,
             endpoint,
-            lifetime,
+            lifetime: CancellationToken::new().drop_guard(),
         })
     }
 
     /// End existing transfers even when the VM must stay registered for
     /// recovery, such as a conflicting port after a saved edit.
     pub(crate) fn revoke(&self) {
-        self.lifetime.send_replace(false);
+        self.lifetime.token().cancel();
     }
 
     /// A failed shutdown leaves the previous boot registered. Its next
     /// listener needs a new lifetime so revoked transfers stay cancelled.
     pub(crate) fn rearm(&mut self) {
-        self.lifetime = watch::channel(true).0;
+        self.lifetime = CancellationToken::new().drop_guard();
     }
 
     pub(crate) fn active(&self) -> bool {
-        *self.lifetime.borrow()
+        !self.lifetime.token().is_cancelled()
     }
 
     pub(crate) fn listen(&self, dispatch: impl Fn(Incoming) + Send + 'static) {
@@ -173,10 +173,10 @@ impl Link {
             return;
         }
         let route = self.route.clone();
-        let end = self.lifetime.subscribe();
+        let end = self.lifetime.token().clone();
         let source = self.endpoint.clone();
         tokio::spawn(async move {
-            let mut cancelled = end.clone();
+            let cancelled = end.clone();
             let accept = async move {
                 loop {
                     match route.accept().await {
@@ -193,7 +193,7 @@ impl Link {
             };
             tokio::select! {
                 biased;
-                _ = cancelled.changed() => (),
+                _ = cancelled.cancelled() => (),
                 _ = accept => (),
             }
         });
@@ -202,7 +202,7 @@ impl Link {
     pub(crate) fn receiver(&self) -> Receiver {
         Receiver {
             route: self.route.clone(),
-            end: self.lifetime.subscribe(),
+            end: self.lifetime.token().clone(),
         }
     }
 
@@ -218,19 +218,19 @@ pub(crate) struct Incoming {
     pub(crate) protocol: Protocol,
     socket: RelaySocket,
     source: Arc<Endpoint>,
-    pub(crate) end: watch::Receiver<bool>,
+    pub(crate) end: CancellationToken,
 }
 
 pub(crate) struct Receiver {
     route: Route,
-    end: watch::Receiver<bool>,
+    end: CancellationToken,
 }
 
 impl Receiver {
     /// Host forwards carry the peer observed by our listener. Revoke both
     /// setup and copying as soon as the machine loses this attachment.
     pub(crate) async fn forward(
-        mut self,
+        self,
         protocol: Protocol,
         port: u16,
         peer: std::net::SocketAddr,
@@ -239,7 +239,7 @@ impl Receiver {
     ) -> Result<(), &'static str> {
         tokio::select! {
             biased;
-            _ = self.end.changed() => Ok(()),
+            _ = self.end.cancelled() => Ok(()),
             result = async {
                 let remote = self.route.forward(protocol, port, peer).await?;
                 let _active = node.active(protocol);
@@ -268,13 +268,13 @@ impl Incoming {
     pub(crate) async fn forward(
         self,
         dial: Dial,
-        mut receiver: Receiver,
+        receiver: Receiver,
         port: u16,
         node: &Node,
     ) -> Result<()> {
         tokio::select! {
             biased;
-            _ = receiver.end.changed() => Ok(()),
+            _ = receiver.end.cancelled() => Ok(()),
             result = self.transfer(dial, receiver.route, port, node) => result,
         }
     }

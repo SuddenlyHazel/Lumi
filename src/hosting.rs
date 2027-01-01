@@ -20,18 +20,11 @@ pub struct Hosted {
     proxies: Vec<IpNet>,
 }
 
-fn dns_name(host: &str) -> bool {
+pub(crate) fn dns_name(host: &str) -> bool {
     host.contains('.')
-        && host.len() <= 253
+        && hostname_validator::is_valid(host)
+        && !host.bytes().any(|b| b.is_ascii_uppercase())
         && host.parse::<std::net::IpAddr>().is_err()
-        && host.split('.').all(|part| {
-            (1..=63).contains(&part.len())
-                && !part.starts_with('-')
-                && !part.ends_with('-')
-                && part
-                    .bytes()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-        })
 }
 
 impl Config {

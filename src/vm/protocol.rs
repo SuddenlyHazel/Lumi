@@ -3,7 +3,8 @@ use crate::network;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[derive(strum::IntoStaticStr, Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[strum(serialize_all = "kebab-case")]
 pub enum Operation {
     Boot,
     Offline,
@@ -28,35 +29,6 @@ pub enum Operation {
     Status,
 }
 
-impl Operation {
-    /// The worker argument also names the operation in traces and guest commands.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Boot => "boot",
-            Self::Offline => "offline",
-            Self::BootRelease => "boot-release",
-            Self::DiscardRelease => "discard-release",
-            Self::Checkpoint => "checkpoint",
-            Self::Fork => "fork",
-            Self::DiscardFork => "discard-fork",
-            Self::Reconcile => "reconcile",
-            Self::CheckRecovery => "check-recovery",
-            Self::Pause => "pause",
-            Self::Stop => "stop",
-            Self::StopRunning => "stop-running",
-            Self::Agent => "agent",
-            Self::ReadGit => "read-git",
-            Self::Sync => "sync",
-            Self::Restore => "restore",
-            Self::Export => "export",
-            Self::Release => "release",
-            Self::Serve => "serve",
-            Self::Check => "check",
-            Self::Status => "status",
-        }
-    }
-}
-
 // Contains the one-boot handshake values. Keep them out of Debug output.
 #[derive(Serialize, Deserialize)]
 pub struct BootReceipt {
@@ -76,7 +48,7 @@ mod tests {
     fn every_worker_argument_round_trips_through_the_cli() {
         let id = MachineId::ephemeral();
         for &op in Operation::value_variants() {
-            let args = ["lumi", "_machine", &id.to_string(), op.as_str()];
+            let args = ["lumi", "_machine", &id.to_string(), op.into()];
             let Action::Vm(Command::Machine { id: parsed, action }) =
                 Cli::try_parse_from(args).unwrap().command
             else {

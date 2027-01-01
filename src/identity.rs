@@ -9,7 +9,7 @@ use rusqlite::{
     ToSql,
     types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef},
 };
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_with::{DeserializeFromStr, SerializeDisplay};
 use std::{
     fmt, fs,
     io::Write,
@@ -26,7 +26,9 @@ const BASE32: Encoding = new_encoding! {
 
 /// Stable across boots, restores and updates. Forks and first publications
 /// each get an independent keypair. Session and request IDs are separate.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, SerializeDisplay, DeserializeFromStr,
+)]
 pub(crate) struct MachineId(EndpointId);
 
 impl MachineId {
@@ -75,20 +77,6 @@ impl FromStr for MachineId {
         Ok(Self(
             EndpointId::from_bytes(&bytes).context("Invalid machine public key")?,
         ))
-    }
-}
-
-impl Serialize for MachineId {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(self)
-    }
-}
-
-impl<'de> Deserialize<'de> for MachineId {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        String::deserialize(deserializer)?
-            .parse()
-            .map_err(serde::de::Error::custom)
     }
 }
 

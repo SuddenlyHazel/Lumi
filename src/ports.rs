@@ -11,13 +11,11 @@ use rusqlite::{
     Connection, params,
     types::{FromSql, FromSqlError, FromSqlResult, ValueRef},
 };
-use serde::de::{
-    DeserializeOwned,
-    value::{Error as DecodeError, StrDeserializer},
-};
+use rusqlite_from_row::FromRow;
+use serde::de::value::{Error as DecodeError, StrDeserializer};
 use std::net::SocketAddrV4;
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, schemars::JsonSchema, FromRow)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PortRequest {
     /// Name of the export in lumi.json.
@@ -68,7 +66,7 @@ impl PortRequest {
             params![
                 project,
                 self.service,
-                self.protocol.as_str(),
+                self.protocol.as_ref(),
                 self.port,
                 self.reason
             ],
@@ -96,7 +94,8 @@ pub(crate) enum Automatic {
     Blocked,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize, Debug, PartialEq)]
+#[derive(strum::AsRefStr, Clone, Copy, Deserialize, Serialize, Debug, PartialEq)]
+#[strum(serialize_all = "lowercase")]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Status {
     Pending,
@@ -107,40 +106,20 @@ pub(crate) enum Status {
 
 // The request columns store the same lowercase labels as the tool protocol.
 // Decode from the borrowed SQLite text without allocating a JSON string.
-fn read_label<T: DeserializeOwned>(value: ValueRef<'_>) -> FromSqlResult<T> {
-    T::deserialize(StrDeserializer::<DecodeError>::new(value.as_str()?))
-        .map_err(FromSqlError::other)
-}
-
-impl FromSql for Protocol {
-    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
-        read_label(value)
-    }
-}
-
-impl FromSql for Status {
-    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
-        read_label(value)
-    }
-}
-
-impl FromSql for Automatic {
-    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
-        read_label(value)
-    }
-}
-
-#[cfg(feature = "microvm")]
-impl Status {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::Approved => "approved",
-            Self::Denied => "denied",
-            Self::Revoked => "revoked",
+macro_rules! sql_label {
+    ($ty:ty) => {
+        impl FromSql for $ty {
+            fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+                Self::deserialize(StrDeserializer::<DecodeError>::new(value.as_str()?))
+                    .map_err(FromSqlError::other)
+            }
         }
-    }
+    };
 }
+
+sql_label!(Protocol);
+sql_label!(Status);
+sql_label!(Automatic);
 
 #[derive(Serialize)]
 pub(crate) struct Record {
@@ -202,7 +181,7 @@ impl Workspace {
         let db = self.connect()?;
         let mut query = db.prepare(
             "SELECT r.id, r.project, d.title, d.owner, r.service, r.protocol, r.port, r.reason,
-                    r.status, r.listen, d.services, p.services, p.vm, a.outcome
+                    r.status, r.listen, d.services AS draft_services, p.services AS published_services, p.vm, a.outcome
              FROM port_requests r JOIN network_machines d ON d.vm=r.project AND NOT d.published
              LEFT JOIN port_auto a ON a.request=r.id
              LEFT JOIN network_machines p ON p.project=r.project AND p.published AND p.active
@@ -212,29 +191,24 @@ impl Workspace {
         let mut rows = query.query(params![project, owner])?;
         let mut records = vec![];
         while let Some(row) = rows.next()? {
-            let request = PortRequest {
-                service: row.get(4)?,
-                protocol: row.get(5)?,
-                port: row.get(6)?,
-                reason: row.get(7)?,
-            };
-            let draft: services::Config = row.get(10)?;
-            let published: Option<services::Config> = row.get(11)?;
+            let request = PortRequest::try_from_row(row)?;
+            let draft: services::Config = row.get("draft_services")?;
+            let published: Option<services::Config> = row.get("published_services")?;
             records.push(Record {
-                id: row.get(0)?,
-                project: row.get(1)?,
-                title: row.get(2)?,
-                owner: row.get(3)?,
-                status: row.get(8)?,
-                automatic: row.get(13)?,
+                id: row.get("id")?,
+                project: row.get("project")?,
+                title: row.get("title")?,
+                owner: row.get("owner")?,
+                status: row.get("status")?,
+                automatic: row.get("outcome")?,
                 listen: row
-                    .get::<_, Option<String>>(9)?
+                    .get::<_, Option<String>>("listen")?
                     .map(|s| s.parse())
                     .transpose()?,
                 draft: request.matches(&draft),
                 published: published.is_some_and(|config| request.matches(&config)),
                 #[cfg(feature = "microvm")]
-                vm: row.get(12)?,
+                vm: row.get("vm")?,
                 listening: false,
                 reserved: false,
                 request,
@@ -251,5 +225,23 @@ impl Workspace {
                 r.get(0)
             })
             .optional()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_labels_match_the_wire_format() {
+        fn check<T: FromSql + Serialize>(label: &str) {
+            let decoded = T::column_result(ValueRef::Text(label.as_bytes())).unwrap();
+            assert_eq!(json!(decoded), label);
+            assert!(T::column_result(ValueRef::Text(b"UNKNOWN")).is_err());
+            assert!(T::column_result(ValueRef::Null).is_err());
+        }
+        check::<Protocol>("udp");
+        check::<Status>("pending");
+        check::<Automatic>("queued");
     }
 }

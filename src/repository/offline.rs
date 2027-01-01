@@ -80,21 +80,22 @@ impl Offline {
         ZlibDecoder::new(file)
             .take((MAX_OBJECT + 64) as u64)
             .read_to_end(&mut raw)?;
+        // Restrict decoding to the bounded header. Re-encode it to reject
+        // noncanonical sizes such as "03" even if the payload has three bytes.
         let split = raw
             .iter()
             .take(63)
             .position(|&b| b == 0)
             .context("Missing Git header")?;
-        let (kind, size) = std::str::from_utf8(&raw[..split])?
-            .split_once(' ')
-            .context("Invalid Git header")?;
+        let header = &raw[..=split];
+        let (kind, size, offset) = gix_object::decode::loose_header(header)?;
         ensure!(
-            size == (raw.len() - split - 1).to_string(),
-            "Git object length mismatch"
+            size == (raw.len() - offset) as u64
+                && header == gix_object::encode::loose_header(kind, size).as_slice(),
+            "Invalid Git object header"
         );
-        let kind = kind.to_owned();
-        raw.drain(..=split);
-        Ok(Some((kind, raw)))
+        raw.drain(..offset);
+        Ok(Some((kind.to_string(), raw)))
     }
 
     fn packed(&mut self, id: &ObjectId) -> Result<(String, Vec<u8>)> {

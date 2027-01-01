@@ -11,7 +11,7 @@ use axum::{
     http::{HeaderValue, StatusCode, Uri, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use include_dir::{Dir, include_dir};
 #[cfg(not(feature = "microvm"))]
@@ -542,44 +542,24 @@ async fn studio_request(Extension(auth): Extension<Auth>, req: Request, next: Ne
 }
 
 fn router(site: Workspace, auth: Auth) -> Router {
-    let routes = Router::new();
+    let project = Router::new()
+        .route("/versions", get(versions))
+        .route("/versions/{number}", get(diff))
+        .route("/app", get(app));
     #[cfg(feature = "microvm")]
-    let routes = routes
-        .route("/api/projects/{id}/forwards", get(projects::forwards))
-        .route("/api/projects/{id}/publication", get(projects::publication))
-        .route(
-            "/api/projects/{id}/publish",
-            axum::routing::post(projects::publish),
-        )
-        .route(
-            "/api/projects/{id}/unpublish",
-            axum::routing::post(projects::unpublish),
-        )
-        .route(
-            "/api/projects/{id}/runtime",
-            get(projects::runtime).post(projects::command),
-        )
-        .route(
-            "/api/projects/{id}/fork",
-            axum::routing::post(projects::fork),
-        )
-        .route(
-            "/api/projects/{id}/undo",
-            axum::routing::post(projects::undo),
-        )
-        .route(
-            "/api/projects/{id}/versions/{number}/restore",
-            axum::routing::post(projects::restore),
-        )
-        .route(
-            "/api/projects/{id}/agent",
-            axum::routing::post(crate::agent::start),
-        );
-    let routes = routes
-        .route("/api/projects/{id}/versions", get(versions))
-        .route("/api/projects/{id}/versions/{number}", get(diff))
+    let project = project
+        .route("/forwards", get(projects::forwards))
+        .route("/publication", get(projects::publication))
+        .route("/publish", post(projects::publish))
+        .route("/unpublish", post(projects::unpublish))
+        .route("/runtime", get(projects::runtime).post(projects::command))
+        .route("/fork", post(projects::fork))
+        .route("/undo", post(projects::undo))
+        .route("/versions/{number}/restore", post(projects::restore))
+        .route("/agent", post(crate::agent::start));
+    let routes = Router::new()
+        .nest("/api/projects/{id}", project)
         .route("/api/preview/{id}/{*file}", get(preview))
-        .route("/api/projects/{id}/app", get(app))
         .route_layer(middleware::from_fn_with_state(site.clone(), auth::owner));
     #[cfg(feature = "microvm")]
     let routes = routes
@@ -589,10 +569,7 @@ fn router(site: Workspace, auth: Auth) -> Router {
             "/api/network/policy",
             axum::routing::put(projects::set_port_policy),
         )
-        .route(
-            "/api/network/requests/{id}",
-            axum::routing::post(projects::review_port),
-        )
+        .route("/api/network/requests/{id}", post(projects::review_port))
         .route("/api/published", get(projects::catalog));
     let routes = routes
         .route("/api/status", get(status))
@@ -604,7 +581,7 @@ fn router(site: Workspace, auth: Auth) -> Router {
     routes
         .route("/auth/login", get(auth::login))
         .route("/auth/callback", get(auth::callback))
-        .route("/auth/logout", axum::routing::post(auth::logout))
+        .route("/auth/logout", post(auth::logout))
         .route("/api/session", get(auth::session))
         .fallback(get(asset))
         .with_state(site)
@@ -630,8 +607,9 @@ pub async fn serve(site: Workspace, config: crate::hosting::Config) -> Result<()
     let auth = Auth::configure(&site, &config).await?;
     let port = config.listen.port();
     let sign_in = auth.origin().is_some();
-    // Closing the channel interrupts guest streams on both app listeners.
-    let (shutdown, mut draining) = tokio::sync::watch::channel(());
+    // Dropping the guard interrupts guest streams on both app listeners.
+    let draining = tokio_util::sync::CancellationToken::new();
+    let shutdown = draining.clone().drop_guard();
     #[cfg(feature = "microvm")]
     let (listener, legacy) = if config.hosted.is_some() {
         (tokio::net::TcpListener::bind(config.listen).await?, None)
@@ -707,7 +685,7 @@ pub async fn serve(site: Workspace, config: crate::hosting::Config) -> Result<()
     // shutdown window. The VM pool still needs to persist routes and stop VMs.
     let result = tokio::select! {
         result = &mut server => result,
-        _ = draining.changed() => {
+        _ = draining.cancelled() => {
             match tokio::time::timeout(std::time::Duration::from_secs(5), &mut server).await {
                 Ok(result) => result,
                 Err(_) => {
@@ -812,6 +790,22 @@ mod tests {
                 .uri(path)
                 .header("Host", "127.0.0.1:7842")
         };
+        for (path, status) in [
+            (format!("/api/projects/{id}/versions"), 200),
+            (format!("/api/projects/{id}/versions/1"), 503),
+            (format!("/api/projects/{id}/versions/2"), 404),
+            (
+                format!("/api/preview/{}/lumi/carbon.js", MachineId::ephemeral()),
+                404,
+            ),
+        ] {
+            let response = routes
+                .clone()
+                .oneshot(local(&path).body(Body::empty())?)
+                .await?;
+            assert_eq!(response.status(), status, "{path}");
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
         let req = local(&format!("/api/preview/{id}/lumi/carbon.js")).body(Body::empty())?;
         let page = routes.clone().oneshot(req).await?;
         assert_eq!(page.status(), StatusCode::OK);

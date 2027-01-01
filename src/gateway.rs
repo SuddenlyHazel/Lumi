@@ -334,24 +334,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_truncated_response_leaves_usage_missing_and_reports_interruption() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let site = Workspace::open(dir.path())?;
-        let gateway = Gateway::fixture(site.clone());
-        let response = axum::http::Response::new("data: {\"type\":\"response.completed\"").into();
-        let mut log = RequestLog {
-            started: Instant::now(),
-            outcome: "cancelled",
-        };
-        let mut output = Vec::new();
-        let result = gateway
-            .relay(response, "test", &mut output, &json!(1), &mut log)
-            .await?;
-        assert_eq!(result["status"], 502);
-        assert_eq!(log.outcome, "interrupted");
-        assert!(output.is_empty());
-        let usage = crate::usage::summary(site, "private-user".into()).await?;
-        assert_eq!(usage["allTime"]["missingUsageRequests"], 1);
+    async fn relay_records_usage_only_for_complete_events() -> Result<()> {
+        let event = json!({"type":"response.completed","response":{
+            "status":"completed","usage":{"input_tokens":34,"output_tokens":8}
+        }});
+        let partial = br#"data: {"type":"response.completed""#.to_vec();
+        let unterminated = format!("data: {event}").into_bytes();
+        let mut complete = unterminated.clone();
+        complete.extend_from_slice(b"\n\ndata: \xff\n\n");
+        for (body, status, outcome, tokens) in [
+            (partial, 502, "interrupted", 0),
+            (unterminated, 502, "interrupted", 0),
+            (complete, 200, "completed", 42),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let site = Workspace::open(dir.path())?;
+            let gateway = Gateway::fixture(site.clone());
+            let response = axum::http::Response::new(body).into();
+            let mut log = RequestLog {
+                started: Instant::now(),
+                outcome: "cancelled",
+            };
+            let mut output = Vec::new();
+            let result = gateway
+                .relay(response, "test", &mut output, &json!(1), &mut log)
+                .await?;
+            assert_eq!(result["status"], status);
+            assert_eq!(log.outcome, outcome);
+            assert_eq!(output.is_empty(), status == 502);
+            let usage = crate::usage::summary(site, "private-user".into()).await?;
+            let totals = &usage["allTime"];
+            assert_eq!(totals["requests"], 1);
+            assert_eq!(totals["totalTokens"], tokens);
+            assert_eq!(totals["missingUsageRequests"], i32::from(status == 502));
+        }
         Ok(())
     }
 

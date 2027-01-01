@@ -190,6 +190,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rearming_a_link_never_revives_old_connections() -> Result<()> {
+        use crate::network::{Link, Node};
+        let dir = tempfile::tempdir()?;
+        let site = Workspace::open(dir.path())?;
+        let id = site.new_machine_id()?;
+        let node = Node::default();
+        let (listener, route) = fixture().await?;
+        let (_, mut link) = tokio::try_join!(
+            answer(
+                &listener,
+                json!({"op":"configure","client":"caller","imports":{}}),
+                b"{\"server\":\"receiver\",\"ok\":true}\n",
+            ),
+            Link::configure(&node, &site, id, route, Config::default())
+        )?;
+        let old = link.receiver();
+        link.revoke();
+        assert!(old.end.is_cancelled());
+        assert!(link.receiver().end.is_cancelled());
+        link.rearm();
+        let current = link.receiver();
+        assert!(!current.end.is_cancelled());
+        assert!(old.end.is_cancelled());
+        drop(link);
+        assert!(current.end.is_cancelled());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn remote_clients_cannot_fall_back_to_loopback() -> Result<()> {
         let (listener, route) = fixture().await?;
         let peer = "192.0.2.1:5012".parse()?;

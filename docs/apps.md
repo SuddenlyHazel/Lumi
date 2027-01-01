@@ -13,13 +13,42 @@ Each project has a [Linux virtual machine (VM)](README.md#where-your-app-runs). 
 
 If you change a database schema, check that older code can still read the current records. Try the migration in a [fork](README.md#what-a-fork-copies) first. [Back up the workspace](hosting.md#back-up-and-recover) before changing the original.
 
-The agent runs without administrator privileges in `/workspace`. The VM has no direct mount of your host’s project directory.
+## What can run in a VM
+
+Pi can run shell commands, install packages, compile code and test your app. Pi and the app share the draft VM’s [2 virtual CPUs and 2 GiB of memory](hosting.md#memory-and-disk-use). Both run without administrator privileges in `/workspace`. The VM has no direct mount of your host’s project directory.
 
 | Task | Tools in the VM |
 | --- | --- |
 | Search files and review changes | ripgrep and Git |
 | Run code and install packages | Python with pip, Node.js with npm, and a C/C++ toolchain |
 | Test the app in a browser | Playwright with Chromium |
+
+### Can I use Rust?
+
+Yes. Python is optional. A [custom server](#run-a-custom-server) must run as a regular user in the Linux VM and start listening on `0.0.0.0:8080` within about 20 seconds. The [default VM image](../guest/Containerfile) leaves out Rust, Cargo, Go and Java. Pi can install tools in its home directory if they support installation without administrator access. Downloads require [Network access](hosting.md#keep-one-app-running-or-change-its-network-access), which allows public services and blocks private IP addresses.
+
+A Rust toolchain installed in the draft stays there. The published app runs in a separate VM. When Lumi runs [installation steps](#keep-dependencies-across-edits) during a publish or restore, they share a 35-second limit. A clean Rust build can take longer. Restoring changes to Rust source, `Cargo.toml` or `Cargo.lock` alone won’t trigger a rebuild.
+
+One option is to save a compatible Linux executable in Git alongside the source and set `"start": "./bin/my-app"` in `lumi.json`. Rebuild and save the executable whenever the source changes.
+
+### Can I run an MQTT broker?
+
+Yes. Run the broker as a background job alongside the web server. Lumi doesn’t include a broker. This `lumi.json` example assumes your project supplies an executable called `mqtt-broker` configured to listen on TCP port `1883`.
+
+```json
+{
+  "jobs": ["./mqtt-broker"],
+  "exports": {
+    "mqtt": { "protocol": "tcp", "port": 1883 }
+  }
+}
+```
+
+The job starts the broker. The export lets [other Lumi apps](#connect-to-another-lumi-app) connect to it. To [connect physical sensors](#connect-a-device-outside-lumi), have the broker listen on `0.0.0.0:1883`, publish the app and arrange port forwarding. The broker must authenticate those clients.
+
+Jobs pause while the VM sleeps. A [new connection can wake it](networking.md#wake-up-and-suspension). Each connected sensor keeps the VM awake and uses one of its [64 shared service connection slots](networking.md#capacity-and-failure-modes).
+
+If the broker exits, Lumi logs the exit in `/data/lumi-server.log` and leaves the web server running. Lumi checks the web server on port `8080` and won’t automatically restart a failed job. A working dashboard alone doesn’t tell you whether the broker is running.
 
 ## Connect to another Lumi app
 

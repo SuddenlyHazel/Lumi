@@ -1,6 +1,10 @@
 use crate::MachineId;
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{
+    Connection, OptionalExtension, ToSql, params,
+    types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef},
+};
+use rusqlite_from_row::FromRow;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -36,13 +40,38 @@ impl Brief {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct Project {
     pub id: MachineId,
     pub revision: i64,
     #[serde(flatten)]
+    #[from_row(rename = "body")]
     pub brief: Brief,
 }
+
+// Keep structured records in their existing JSON text columns. Read from
+// SQLite's borrowed text directly, without an intermediate String or Value.
+macro_rules! json_column {
+    ($ty:ty) => {
+        impl FromSql for $ty {
+            fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+                serde_json::from_str(value.as_str()?).map_err(FromSqlError::other)
+            }
+        }
+
+        impl ToSql for $ty {
+            fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+                serde_json::to_string(self)
+                    .map(ToSqlOutput::from)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))
+            }
+        }
+    };
+}
+
+json_column!(Brief);
+json_column!(App);
+json_column!(crate::services::Config);
 
 #[derive(Clone)]
 pub struct Workspace(PathBuf);
@@ -88,34 +117,19 @@ impl Workspace {
         let mut query = db.prepare(
             "SELECT d.id, d.revision, d.body FROM drafts d LEFT JOIN project_owners o ON o.project=d.id
              WHERE ?1 IS NULL OR coalesce(o.user_id,'local')=?1 ORDER BY d.updated DESC, d.rowid DESC")?;
-        let mut rows = query.query([user])?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            out.push(Project {
-                id: row.get(0)?,
-                revision: row.get(1)?,
-                brief: serde_json::from_str(&row.get::<_, String>(2)?)?,
-            });
-        }
-        Ok(out)
+        let rows = query.query_map([user], Project::try_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn read(&self, id: MachineId) -> Result<Option<Project>> {
-        let result = self
+        Ok(self
             .connect()?
-            .query_row("SELECT revision, body FROM drafts WHERE id=?1", [id], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-            })
-            .optional()?;
-        result
-            .map(|(revision, body)| {
-                Ok(Project {
-                    id,
-                    revision,
-                    brief: serde_json::from_str(&body)?,
-                })
-            })
-            .transpose()
+            .query_row(
+                "SELECT id, revision, body FROM drafts WHERE id=?1",
+                [id],
+                Project::try_from_row,
+            )
+            .optional()?)
     }
 
     pub fn owns(&self, id: MachineId, user: &str) -> Result<bool> {
@@ -157,7 +171,7 @@ impl Workspace {
     ) -> Result<Project> {
         tx.execute(
             "INSERT INTO drafts(id,body) VALUES (?1,?2)",
-            params![id, serde_json::to_string(&brief)?],
+            params![id, brief],
         )?;
         if user != "local" {
             tx.execute(
@@ -178,11 +192,7 @@ impl Workspace {
         let changed = self.connect()?.execute(
             "UPDATE drafts SET revision = revision + 1, body = ?1, updated = unixepoch('subsec')
              WHERE id = ?2 AND revision = ?3",
-            params![
-                serde_json::to_string(&project.brief)?,
-                project.id,
-                project.revision,
-            ],
+            params![project.brief, project.id, project.revision,],
         )?;
         if changed == 0 {
             return Ok(None);
@@ -199,20 +209,13 @@ pub struct ConnectionRequest {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct Message {
     pub role: String,
     pub content: String,
-    #[serde(
-        default,
-        rename = "connectionRequests",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub connection_requests: Vec<ConnectionRequest>,
-    #[serde(
-        default,
-        rename = "portRequests",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub port_requests: Vec<crate::ports::PortRequest>,
 }
 
@@ -269,9 +272,10 @@ pub struct TurnEvidence {
     pub port_requests: Vec<crate::ports::PortRequest>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, FromRow)]
 pub struct Version {
     pub version: i64,
+    #[from_row(rename = "commit_id")]
     pub commit: String,
     pub created: f64,
     pub summary: String,
