@@ -49,6 +49,7 @@ Run `make browsers` once to install Chromium, then run `make verify`. Choose add
 | `./scripts/cargo test --locked --no-default-features` | The studio and storage build without the VM runtime |
 | `make test-pi` | Session recovery, chat import, and connection requests with simulated model responses |
 | `make smoke` | Project tools, Chromium, Pi, checkpoint recovery, fork isolation, publication and release restart in temporary offline VMs |
+| `make test-packages` | [Pi installs Lua and its development headers](../web/tests/packages.spec.ts) in a temporary draft, links a C program, publishes and checks access after disabling the network and extended privileges. Requires KVM and access to Debian mirrors. |
 | `make test-vm` | Storage, WebSockets, suspension, recovery, app identity, [TCP and UDP between VMs](../web/tests/network.spec.ts), connection access, [live edits, undo, forks](../web/tests/direct.spec.ts), and [publishing across accounts](../web/tests/published.spec.ts) without an OpenAI key |
 | `make guest` | The project toolchain image in Docker |
 

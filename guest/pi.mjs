@@ -72,6 +72,10 @@ Use one unchanged placeholder in an HTTPS request header to its exact host on po
 Keep placeholders out of source, logs, browser code, URLs and request bodies.
 Report what you actually checked.`
 
+function canInstallPackages(state) {
+  return state.installPackages === true && state.network === true
+}
+
 function environment(state) {
   const connections = (state.connections ?? []).map(({ name, host, enabled }) => ({
     name,
@@ -82,10 +86,39 @@ function environment(state) {
     state.network === false
       ? 'Internet access is off. Private Lumi services still work. External connections are unavailable.'
       : '',
+    canInstallPackages(state)
+      ? 'Use install_packages for Debian tools and native libraries needed in this draft. Prefer user-local installs for other tools. System packages survive restarts and forks, but are not copied to the published VM. Check runtime dependencies before publishing.'
+      : 'System package installation is disabled. Use the existing tools or install tools under your home directory when network access permits.',
     'Project connections: ' + JSON.stringify(connections),
   ]
     .filter(Boolean)
     .join('\n')
+}
+
+function packageTool(installPackages) {
+  return {
+    name: 'install_packages',
+    label: 'Install system packages',
+    // A build in the same batch must wait for the installation to finish.
+    executionMode: 'sequential',
+    description:
+      'Install Debian bookworm packages in this draft. Use exact package names (for example, golang-go or libsqlite3-dev). No flags, paths, versions or URLs. Wait for completion before building.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['packages'],
+      properties: {
+        packages: { type: 'array', items: { type: 'string' }, minItems: 1, maxItems: 16 },
+      },
+    },
+    async execute(id) {
+      // Pi combines the provider call ID and output item ID with a pipe.
+      // Only the host's copy of the original arguments reaches the installer.
+      const result = await installPackages(id.split('|', 1)[0])
+      if (!result.installed) throw new Error(result.error || 'Could not install system packages.')
+      return { content: [{ type: 'text', text: 'Packages installed in the draft.' }], details: {} }
+    },
+  }
 }
 
 function connectionTool(notify) {
@@ -233,6 +266,7 @@ export async function runPi({
   prompt,
   browser,
   mcpTool,
+  installPackages,
   fetch,
   signal,
   notify,
@@ -281,7 +315,8 @@ export async function runPi({
       appendSystemPromptOverride: () => [instructions, environment(state), context],
     })
     await loader.reload()
-    const services = serviceTools(mcpTool)
+    const tools = serviceTools(mcpTool)
+    if (canInstallPackages(state)) tools.push(packageTool(installPackages))
     const result = await createAgentSession({
       cwd: process.cwd(),
       agentDir: directory,
@@ -299,10 +334,10 @@ export async function runPi({
         'find',
         'ls',
         'browser',
-        ...services.map((tool) => tool.name),
+        ...tools.map((tool) => tool.name),
         'request_connection',
       ],
-      customTools: [browser, ...services, connectionTool(notify)],
+      customTools: [browser, ...tools, connectionTool(notify)],
     })
     session = result.session
     const abort = () => {

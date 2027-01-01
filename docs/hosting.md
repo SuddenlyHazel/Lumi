@@ -144,6 +144,7 @@ Set these variables in the environment that starts Lumi. Restart Lumi after chan
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `LUMI_DATA_DIR` | `.lumi` in the working directory | Sets the workspace location. The `--data-dir` flag takes precedence. |
+| `LUMI_AGENT_PRIVILEGES` | `standard` | Set to `extended` to [let Pi install Debian packages](#let-pi-install-debian-packages) in drafts with network access. |
 | `LUMI_NETWORK_OPERATORS` | Unset | Comma-separated Lumi user IDs allowed to [review port requests](#review-requests-in-network) across the host. |
 | `LUMI_FORWARDS_FILE` | Unset | Reads [TCP and UDP port mappings](#forward-a-published-service) from a host JSON file at startup. |
 | `LUMI_MAX_RUNNING_MACHINES` | Unset | Sets a positive limit on [simultaneous VMs](#manage-vm-capacity). |
@@ -156,6 +157,14 @@ Set these variables in the environment that starts Lumi. Restart Lumi after chan
 | `LUMI_LOG_FORMAT` | `text` | Choose `json` for one structured event per line on standard error. |
 | `RUST_LOG` | `lumi=info` | Set `lumi=debug` to include fast app reads, status checks and static assets. |
 | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | Unset | Set a collector's full HTTP endpoint to [export traces](#export-traces). |
+
+### Let Pi install Debian packages
+
+By default, Pi can install tools in its home directory and add project dependencies with npm or pip. To let Pi install compilers and native libraries from Debian as well, set `LUMI_AGENT_PRIVILEGES=extended` in the server environment and restart Lumi. This applies to everyone who can edit a draft on this host. Lumi refuses to start with any value other than `standard` or `extended`.
+
+Only enable this for people you trust to choose system packages. During a chat, Pi can request up to 16 exact package names at a time. Lumi runs a fixed installer as root inside that draft VM. It uses the image’s signed Debian repositories and can run package setup scripts as root. Pi cannot supply a repository, URL, shell command or installer option. Pi’s shell, app servers, jobs and project setup commands still run as a regular user. The installer requires **Network access** and follows the VM’s existing network rules.
+
+Returning to `standard` and restarting Lumi stops future installs. Installed packages stay on the draft disk across restarts, code restores and forks. Even an interrupted edit or failed install can leave changes behind. For troubleshooting, ask Pi to check `/var/log/lumi-packages.log` in the draft. Published apps have a separate VM and [need their own runtime dependencies](apps.md#keep-dependencies-across-edits).
 
 ### Keep one app running or change its network access
 

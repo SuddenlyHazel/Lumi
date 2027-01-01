@@ -19,7 +19,9 @@
 //! records and saved [`Preferences`]. These settings also record wake permission.
 use crate::prelude::*;
 use crate::{
-    connections, network,
+    connections,
+    hosting::AgentPrivileges,
+    network,
     project_error::ProjectError,
     repository::{self, Query, Reply},
     store::TurnEvidence,
@@ -62,6 +64,7 @@ pub struct Pool(Arc<Inner>);
 /// Workspace-wide resources shared by every [`Pool`].
 struct Inner {
     capacity: Option<capacity::Capacity>,
+    agent_privileges: AgentPrivileges,
     /// Count registered boots without taking lifecycle locks during a scrape.
     registered: Arc<AtomicUsize>,
     /// Cap concurrent relay work across all machines, including pending wakes.
@@ -319,9 +322,28 @@ pub struct Edit {
     root: PathBuf,
     /// Network setting to carry over to a fork or publication.
     pub network: bool,
+    privileges: AgentPrivileges,
 }
 
 impl Edit {
+    pub fn can_install_packages(&self) -> bool {
+        self.privileges == AgentPrivileges::Extended && self.network && !self.lease.unit.published
+    }
+
+    pub async fn install_packages(&self, packages: vm::Packages) -> Result<(), ProjectError> {
+        if !self.can_install_packages() {
+            return Err(ProjectError::BadRequest("System packages are disabled."));
+        }
+        invoke(
+            &self.root,
+            self.lease.unit.id,
+            Operation::InstallPackages,
+            Some(json!(packages)),
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Build the host worker command that launches the agent in this draft's VM.
     pub fn command(&self) -> std::process::Command {
         vm::worker(&self.root, self.lease.unit.id, Operation::Agent)
@@ -486,6 +508,7 @@ impl Pool {
             .unwrap_or(900);
         Self(Arc::new(Inner {
             capacity: None,
+            agent_privileges: AgentPrivileges::default(),
             registered: Arc::default(),
             connections: Arc::new(tokio::sync::Semaphore::new(512)),
             forwards,
@@ -497,6 +520,13 @@ impl Pool {
             idle: Duration::from_secs(seconds),
             closing: AtomicBool::new(false),
         }))
+    }
+
+    pub fn with_agent_privileges(mut self, privileges: AgentPrivileges) -> Self {
+        Arc::get_mut(&mut self.0)
+            .expect("configure before sharing pool")
+            .agent_privileges = privileges;
+        self
     }
 
     async fn root(&self, id: MachineId) -> Result<&PathBuf> {
@@ -820,6 +850,7 @@ impl Pool {
             lease: live.pin(&unit)?.1,
             root: self.root(id).await?.clone(),
             network: live.prefs.network,
+            privileges: self.0.agent_privileges,
         })
     }
 

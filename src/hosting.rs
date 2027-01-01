@@ -12,6 +12,24 @@ pub struct Config {
     pub listen: SocketAddr,
     pub hosted: Option<Arc<Hosted>>,
     pub origin: Option<String>,
+    pub agent_privileges: AgentPrivileges,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AgentPrivileges {
+    #[default]
+    Standard,
+    Extended,
+}
+
+impl AgentPrivileges {
+    fn parse(value: Option<&str>) -> Result<Self> {
+        match value {
+            None | Some("standard") => Ok(Self::Standard),
+            Some("extended") => Ok(Self::Extended),
+            _ => bail!("Set LUMI_AGENT_PRIVILEGES to standard or extended."),
+        }
+    }
 }
 
 pub struct Hosted {
@@ -37,13 +55,18 @@ impl Config {
                 })
                 .transpose()
         };
-        let config = Self::parse(
+        let mut config = Self::parse(
             port,
             get("LUMI_BIND")?,
             get("LUMI_PUBLIC_URL")?,
             get("LUMI_APP_DOMAIN")?,
             get("LUMI_TRUSTED_PROXIES")?,
         )?;
+        config.agent_privileges = AgentPrivileges::parse(get("LUMI_AGENT_PRIVILEGES")?.as_deref())?;
+        ensure!(
+            cfg!(feature = "microvm") || config.agent_privileges == AgentPrivileges::Standard,
+            "Extended agent privileges require the microvm feature."
+        );
         if config.hosted.is_some() {
             ensure!(
                 cfg!(feature = "microvm"),
@@ -98,6 +121,7 @@ impl Config {
             return Ok(Self {
                 listen,
                 origin,
+                agent_privileges: AgentPrivileges::default(),
                 hosted: None,
             });
         }
@@ -139,6 +163,7 @@ impl Config {
         Ok(Self {
             listen,
             origin,
+            agent_privileges: AgentPrivileges::default(),
             hosted: Some(Arc::new(Hosted {
                 studio,
                 apps,
@@ -187,6 +212,17 @@ impl Hosted {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_explicit_extended_enables_system_packages() {
+        use AgentPrivileges::*;
+        assert_eq!(AgentPrivileges::parse(None).unwrap(), Standard);
+        assert_eq!(AgentPrivileges::parse(Some("standard")).unwrap(), Standard);
+        assert_eq!(AgentPrivileges::parse(Some("extended")).unwrap(), Extended);
+        for invalid in ["", "admin", "true", "Extended", "extended "] {
+            assert!(AgentPrivileges::parse(Some(invalid)).is_err());
+        }
+    }
     #[cfg(feature = "microvm")]
     #[test]
     fn require_the_actual_proxy_peer_and_unambiguous_headers() {

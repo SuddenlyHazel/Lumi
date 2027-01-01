@@ -3,8 +3,9 @@
 use crate::prelude::*;
 use crate::{
     gateway::Gateway,
-    machines::Pool,
+    machines::{Edit, Pool},
     mcp,
+    project_error::ProjectError,
     store::{App, ConnectionRequest, Message, PiSession, Project, TurnEvidence},
 };
 use axum::{
@@ -14,6 +15,7 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
+use futures_util::future::BoxFuture;
 use std::{
     convert::Infallible,
     process::Stdio,
@@ -135,7 +137,7 @@ async fn turn(
     progress: &mut Progress,
 ) -> Result<Value> {
     progress.stage = "gateway";
-    let gateway = Gateway::new(site.clone(), user_id.clone(), id)?;
+    let mut gateway = Gateway::new(site.clone(), user_id.clone(), id)?;
     progress.stage = "workspace";
     emit(tx, json!({"activity":"Opening your project workspace"})).await?;
     let edit = pool.edit(id).await?;
@@ -177,11 +179,13 @@ async fn turn(
         outgoing: child.stdin.take().context("Missing agent input stream.")?,
         mcp: BufReader::new(mcp::channel(site.clone(), id, Some(staged.clone()))),
         tx,
-        gateway: &gateway,
+        gateway: &mut gateway,
+        installer: edit.can_install_packages().then_some(&edit),
+        installing: None,
     };
     let metadata = json!({"model":crate::gateway::model(),"history":app.history,
         "revision":project.revision,"version":app.version,"commit":app.commit,"turns":turns,
-        "connections":connections,"network":edit.network});
+        "connections":connections,"network":edit.network,"installPackages":edit.can_install_packages()});
     let pending = tokio::select! {
         biased;
         _ = tx.closed() => Err(anyhow::anyhow!("Browser disconnected.")),
@@ -335,6 +339,8 @@ impl Candidate {
 #[derive(Deserialize)]
 #[serde(tag = "method")]
 enum Relay {
+    #[serde(rename = "_lumi/install_packages")]
+    InstallPackages { id: Value, params: String },
     #[serde(rename = "_lumi/mcp")]
     Mcp { id: Value, params: Value },
     #[serde(rename = "_lumi/respond")]
@@ -348,7 +354,9 @@ struct Session<'a> {
     outgoing: tokio::process::ChildStdin,
     mcp: BufReader<tokio::io::DuplexStream>,
     tx: &'a Events,
-    gateway: &'a Gateway,
+    gateway: &'a mut Gateway,
+    installer: Option<&'a Edit>,
+    installing: Option<BoxFuture<'a, Result<(), ProjectError>>>,
 }
 
 async fn read(io: &mut (impl AsyncBufRead + Unpin)) -> Result<Value> {
@@ -379,7 +387,30 @@ pub(crate) async fn send(io: &mut (impl AsyncWrite + Unpin), value: Value) -> Re
 }
 
 impl Session<'_> {
+    async fn install_packages(&mut self, call: &str) -> Value {
+        let Some(edit) = self.installer else {
+            return json!({"error":"System packages are unavailable for this draft."});
+        };
+        let Some(packages) = self.gateway.take_install(call) else {
+            return json!({"error":"Use 1–16 distinct, exact Debian package names in a fresh install_packages call."});
+        };
+        let pending = self
+            .installing
+            .insert(Box::pin(edit.install_packages(packages)));
+        let result = pending.await;
+        self.installing = None;
+        match result {
+            Ok(()) => json!({"installed":true}),
+            Err(error) => json!({"error":error.to_string()}),
+        }
+    }
+
     async fn close(mut self, child: &mut Child, commit: bool) -> Result<()> {
+        // A browser disconnect cancels run(). Keep the edit lease until
+        // the bounded worker finishes, before rollback or another edit.
+        if let Some(pending) = self.installing.take() {
+            let _ = pending.await;
+        }
         timeout(Duration::from_mins(2), async {
             if commit {
                 send(
@@ -479,6 +510,10 @@ impl Session<'_> {
             let relay: Relay =
                 serde_json::from_value(event).context("The agent sent an invalid request.")?;
             let (id, result) = match relay {
+                Relay::InstallPackages { id, params } => {
+                    progress.stage = "packages";
+                    (id, self.install_packages(&params).await)
+                }
                 Relay::Mcp { id, params } => {
                     progress.stage = "mcp";
                     let expects_reply = params.get("id").is_some();
@@ -525,7 +560,7 @@ mod tests {
     #[tokio::test]
     async fn malformed_model_call_ends_the_relay_without_committing() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let gateway = Gateway::fixture(Workspace::open(dir.path())?);
+        let mut gateway = Gateway::fixture(Workspace::open(dir.path())?);
         let (tx, _rx) = mpsc::channel(4);
         // The guest expects EOF on rejection. An acknowledgement, another
         // request or a killed relay would cause the close assertion to fail.
@@ -538,6 +573,9 @@ mod tests {
                 read -r open
                 echo '{"id":2,"result":{"sessionId":"fixture"}}'
                 read -r prompt
+                echo '{"id":"ungranted","method":"_lumi/install_packages","params":"call_1"}'
+                read -r refused
+                echo "$refused" | grep -q 'System packages are unavailable'
                 echo '{"id":"bad","method":"_lumi/respond","params":[]}'
                 if read -r unexpected; then exit 1; fi
             "#,
@@ -551,7 +589,9 @@ mod tests {
             outgoing: child.stdin.take().unwrap(),
             mcp: BufReader::new(tokio::io::duplex(64).0),
             tx: &tx,
-            gateway: &gateway,
+            gateway: &mut gateway,
+            installer: None,
+            installing: None,
         };
         let mut progress = Progress::default();
         timeout(Duration::from_secs(5), async {

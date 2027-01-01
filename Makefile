@@ -1,6 +1,6 @@
 CARGO = ./scripts/cargo
 KVM_WORKERS ?= 1
-.PHONY: build run release check browsers test verify deps audit outdated smoke guest test-vm test-pi
+.PHONY: build run release check browsers test verify deps audit outdated smoke guest test-vm test-pi test-packages
 
 build:
 	$(CARGO) build --locked
@@ -48,6 +48,9 @@ smoke: build
 guest:
 	tar -C guest -cf - Containerfile package.json package-lock.json check.mjs | docker build -t lumi-dev-tools:local -f Containerfile -
 	docker run --rm --network none --cap-drop ALL --shm-size=192m lumi-dev-tools:local node /opt/lumi/check.mjs
+
+test-packages: build
+	umask 077 && cd web && LUMI_KVM_TEST=1 LUMI_APT_TEST=1 ./node_modules/.bin/playwright test --workers=1 --output=../target/packages-results tests/packages.spec.ts
 
 test-vm: build
 	umask 077 && cd web && LUMI_KVM_TEST=1 ./node_modules/.bin/playwright test --workers=$(KVM_WORKERS) --output=../target/vm-results tests/persistent.spec.ts tests/direct.spec.ts tests/published.spec.ts tests/network.spec.ts tests/network-peers.spec.ts tests/ingress.spec.ts tests/lifecycle.spec.ts tests/capacity.spec.ts tests/services.spec.ts
