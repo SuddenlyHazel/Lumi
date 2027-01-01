@@ -53,17 +53,21 @@ fn sample(db: &Connection, at: i64, vm: &str, source: &Value, memory: &str) -> R
     Ok(())
 }
 
-pub(super) fn series(site: &Workspace, vm: &str, step: i64) -> Result<Vec<Value>> {
+pub(super) fn since(step: i64) -> Result<i64> {
     let (_, window) = WINDOWS
         .into_iter()
         .find(|v| v.0 == step)
         .context(ProjectError::BadRequest("Invalid time range."))?;
+    Ok(now() - window)
+}
+
+pub(super) fn series(site: &Workspace, vm: &str, step: i64) -> Result<Vec<Value>> {
     let db = site.connect()?;
     let mut q = db.prepare(
         "SELECT at,cpu/nullif(ticks,0),memory/samples,disk/samples FROM ops_samples
         WHERE vm=?1 AND step=?2 AND at>=?3 ORDER BY at",
     )?;
-    Ok(q.query_map(params![vm, step, now() - window], |r| {
+    Ok(q.query_map(params![vm, step, since(step)?], |r| {
         Ok(json!([
             r.get::<_, i64>(0)?,
             r.get::<_, Option<f64>>(1)?,
@@ -81,6 +85,7 @@ pub(super) fn trim(db: &Connection, at: i64) -> Result<()> {
             params![step, at - window],
         )?;
     }
+    db.execute("DELETE FROM ops_wakes WHERE started<?1", [at - 30 * 86400])?;
     db.execute("DELETE FROM ops_events WHERE at<?1 OR id<=(SELECT id FROM ops_events ORDER BY id DESC LIMIT 1 OFFSET 50000)",[at-30*86400])?;
     db.execute(
         "DELETE FROM ops_alerts WHERE resolved<?1",

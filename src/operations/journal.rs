@@ -3,6 +3,43 @@
 use super::*;
 use rusqlite::Connection;
 
+pub(super) enum Record {
+    Event(Event),
+    Wake {
+        id: uuid::Uuid,
+        vm: MachineId,
+        at: i64,
+        reason: &'static str,
+    },
+    End {
+        id: uuid::Uuid,
+        elapsed: Duration,
+    },
+    Flush(tokio::sync::oneshot::Sender<()>),
+}
+
+impl Record {
+    pub(super) fn insert(&self, db: &Connection) -> Result<()> {
+        match self {
+            Self::Event(event) => event.insert(db, None)?,
+            Self::Wake { id, vm, at, reason } => {
+                db.execute(
+                    "INSERT INTO ops_wakes(boot,vm,started,reason) VALUES(?1,?2,?3,?4)",
+                    params![id.to_string(), vm, at, reason],
+                )?;
+            }
+            Self::End { id, elapsed } => {
+                db.execute(
+                    "UPDATE ops_wakes SET duration_ms=?1 WHERE boot=?2",
+                    params![elapsed.as_millis() as u64, id.to_string()],
+                )?;
+            }
+            Self::Flush(_) => (),
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Event {
     pub at: i64,
     pub vm: Option<MachineId>,
@@ -20,7 +57,7 @@ impl Event {
     }
 }
 
-pub(super) async fn write(pool: Pool, mut rx: mpsc::Receiver<Event>) {
+pub(super) async fn write(pool: Pool, mut rx: mpsc::Receiver<Record>) {
     loop {
         let mut batch = Vec::new();
         if rx.recv_many(&mut batch, 128).await == 0 {
@@ -30,10 +67,15 @@ pub(super) async fn write(pool: Pool, mut rx: mpsc::Receiver<Event>) {
             .storage(move |site| {
                 let mut db = site.connect()?;
                 let tx = db.transaction()?;
-                for event in batch {
-                    event.insert(&tx, None)?;
+                for entry in &batch {
+                    entry.insert(&tx)?;
                 }
                 tx.commit()?;
+                for entry in batch {
+                    if let Record::Flush(done) = entry {
+                        let _ = done.send(());
+                    }
+                }
                 Ok(())
             })
             .await

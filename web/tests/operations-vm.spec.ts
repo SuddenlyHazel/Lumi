@@ -23,6 +23,8 @@ test('sampling sees guest resources and services without waking a suspended VM',
     await runtime(project, 'start')
     await expect.poll(machine, { timeout: 55000, intervals: [2000] }).toMatchObject({
       id: project.id,
+      wakeReason: 'studio start',
+      uptime: expect.any(Number),
       rss: expect.any(Number),
       cpu: expect.any(Number),
       guest: {
@@ -60,6 +62,13 @@ test('sampling sees guest resources and services without waking a suspended VM',
       .poll(async () => (await machine()).suspended, { timeout: 80000, intervals: [3000] })
       .toBeGreaterThan(0)
     expect(await runtime(project, 'status')).toMatchObject({ state: 'suspended' })
+    const history = await json(await owner.get(api + '/history?step=5&vm=' + project.id))
+    expect(history.wakes).toMatchObject({
+      count: 1,
+      completed: 1,
+      reasons: [{ reason: 'studio start', count: 1 }],
+    })
+    expect(history.wakes.averageMs).toBeGreaterThan(0)
     const logs = await json(await owner.get(api + '/logs?vm=' + project.id))
     expect(logs).toEqual(
       expect.arrayContaining([expect.objectContaining({ message: 'Completed suspend' })]),

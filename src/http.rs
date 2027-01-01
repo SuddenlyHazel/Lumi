@@ -792,6 +792,7 @@ pub async fn serve(site: Workspace, config: crate::hosting::Config) -> Result<()
             },
         )
         .await?;
+        crate::operations::start_journal(pool.clone());
         pool.launch().await?;
         let board = crate::operations::start(pool.clone())?;
         readiness.store(true, std::sync::atomic::Ordering::Release);
@@ -837,7 +838,10 @@ pub async fn serve(site: Workspace, config: crate::hosting::Config) -> Result<()
         }
     };
     #[cfg(feature = "microvm")]
-    pool.shutdown().await;
+    {
+        pool.shutdown().await;
+        crate::operations::flush().await;
+    }
     result?;
     tracing::info!("Lumi stopped");
     Ok(())

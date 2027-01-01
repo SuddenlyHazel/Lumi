@@ -61,10 +61,20 @@ async fn observe<S, T>(
 }
 
 fn current_boot(live: &Live) -> Option<uuid::Uuid> {
-    live.running.as_ref().map(|running| running.boot_id)
+    live.running.as_ref().map(|running| running.boot.id)
 }
 
 impl Pool {
+    pub(crate) fn operations_config(&self) -> Value {
+        let privileges = match self.0.agent_privileges {
+            AgentPrivileges::Standard => "Standard",
+            AgentPrivileges::Extended => "Extended",
+        };
+        json!({"version":env!("CARGO_PKG_VERSION"),"agentPrivileges":privileges,
+               "idleSeconds":self.0.idle.as_secs(),"vcpus":vm::VCPUS,
+               "memory":u64::from(vm::MEMORY_MIB)*1024*1024})
+    }
+
     pub(crate) async fn probe_running(&self) {
         let Some(root) = self.0.root.get() else {
             return;
@@ -151,7 +161,9 @@ impl Pool {
             app["leases"] = json!(unit.pins.load(Ordering::Relaxed));
             app["editing"] = json!(unit.edit.try_lock().is_err());
             if let Some(running) = &live.running {
-                app["boot"] = json!(running.boot_id.to_string());
+                app["boot"] = json!(running.boot.id.to_string());
+                app["uptime"] = json!(running.boot.started.elapsed().as_secs());
+                app["wakeReason"] = json!(running.boot.reason);
                 app["lastActive"] = json!(
                     crate::operations::now()
                         - if unit.busy() {
@@ -199,7 +211,7 @@ impl Pool {
         ensure!(
             live.running
                 .as_ref()
-                .is_some_and(|r| r.boot_id.to_string() == boot),
+                .is_some_and(|r| r.boot.id.to_string() == boot),
             busy
         );
         let active = self

@@ -20,7 +20,9 @@ use tokio::sync::{RwLock, mpsc};
 mod history;
 mod journal;
 mod resources;
-use journal::{Event, audit};
+mod wakes;
+use journal::{Event, Record, audit};
+pub(crate) use wakes::Boot;
 
 type Reply = Result<Json<Value>, ProjectError>;
 #[derive(Clone, Default)]
@@ -49,41 +51,62 @@ fn private(id: &str) -> bool {
     admin(id) && ids("LUMI_LOG_READERS").iter().any(|v| v == id)
 }
 
-static EVENTS: OnceLock<mpsc::Sender<Event>> = OnceLock::new();
+static EVENTS: OnceLock<mpsc::Sender<Record>> = OnceLock::new();
 pub(crate) fn event(vm: Option<MachineId>, component: &'static str, error: bool, message: String) {
     if let Some(tx) = EVENTS.get() {
-        let _ = tx.try_send(Event {
+        let _ = tx.try_send(Record::Event(Event {
             at: now(),
             vm,
             component,
             error,
             message,
             trace: None,
-        });
+        }));
     }
 }
 pub(crate) fn http_failure(vm: Option<MachineId>, id: &str, message: String) {
     if let Some(tx) = EVENTS.get() {
-        let _ = tx.try_send(Event {
+        let _ = tx.try_send(Record::Event(Event {
             at: now(),
             vm,
             component: "http",
             error: true,
             message,
             trace: Some(id.to_owned()),
-        });
+        }));
+    }
+}
+
+/// Install the journal before the pool schedules any always-on boots.
+pub(crate) fn start_journal(pool: Pool) {
+    if !ids("LUMI_ADMINS").is_empty() {
+        let (tx, rx) = mpsc::channel(1024);
+        let _ = EVENTS.set(tx);
+        tokio::spawn(journal::write(pool, rx));
+    }
+}
+
+pub(crate) async fn flush() {
+    let Some(tx) = EVENTS.get() else { return };
+    let (done, wait) = tokio::sync::oneshot::channel();
+    let drain = async {
+        tx.send(Record::Flush(done)).await.ok()?;
+        wait.await.ok()
+    };
+    if !matches!(
+        tokio::time::timeout(Duration::from_secs(3), drain).await,
+        Ok(Some(()))
+    ) {
+        tracing::warn!("Could not flush the operations journal");
     }
 }
 
 pub(crate) fn start(pool: Pool) -> Result<Board> {
     let board = Board::default();
-    if ids("LUMI_ADMINS").is_empty() {
+    if EVENTS.get().is_none() {
         return Ok(board);
     }
     let settings = Arc::new(history::Thresholds::load()?);
-    let (tx, rx) = mpsc::channel(1024);
-    let _ = EVENTS.set(tx);
-    tokio::spawn(journal::write(pool.clone(), rx));
     let guest_pool = pool.clone();
     tokio::spawn(async move {
         loop {
@@ -92,6 +115,7 @@ pub(crate) fn start(pool: Pool) -> Result<Board> {
         }
     });
     let latest = board.clone();
+    let config = pool.operations_config();
     tokio::spawn(async move {
         let mut collector = history::Collector::default();
         let mut tick = tokio::time::interval(Duration::from_secs(5));
@@ -104,7 +128,7 @@ pub(crate) fn start(pool: Pool) -> Result<Board> {
             };
             let count = pool.sample().await;
 
-            let view = json!({"machines":machines,"running":count.running,"reserved":count.reserved,
+            let view = json!({"config":config,"machines":machines,"running":count.running,"reserved":count.reserved,
                 "limit":count.limit,"maximum":count.maximum,"connections":count.active,"drops":count.drops});
             let thresholds = settings.clone();
             let result = pool
@@ -166,6 +190,9 @@ async fn history(Extension(pool): Extension<Pool>, Query(q): Query<History>) -> 
         pool.storage(move |site| {
             let vm = q.vm.map(|v| v.to_string()).unwrap_or_default();
             let points = history::series(site, &vm, q.step)?;
+            let wakes =
+                q.vm.map(|id| wakes::summary(site, id, history::since(q.step)?))
+                    .transpose()?;
             let releases = if let Some(id) = q.vm {
                 let project = site.connect()?.query_row(
                     "SELECT project FROM network_machines WHERE vm=?1",
@@ -176,7 +203,7 @@ async fn history(Extension(pool): Extension<Pool>, Query(q): Query<History>) -> 
             } else {
                 vec![]
             };
-            Ok(json!({"points":points,"deployments":releases}))
+            Ok(json!({"points":points,"deployments":releases,"wakes":wakes}))
         })
         .await?,
     ))

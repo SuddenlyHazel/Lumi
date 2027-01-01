@@ -45,6 +45,9 @@ fn tools() -> &'static [u8] {
     }
 }
 
+pub(crate) const VCPUS: u8 = 2;
+pub(crate) const MEMORY_MIB: u32 = 2048;
+
 pub fn status() -> &'static str {
     match std::fs::OpenOptions::new()
         .read(true)
@@ -231,8 +234,8 @@ fn machine_spec(name: &str) -> MachineSpec {
         detached: true,
         ..Default::default()
     };
-    spec.resources.memory_mib = 2048;
-    spec.resources.cpus = 2;
+    spec.resources.memory_mib = MEMORY_MIB;
+    spec.resources.cpus = VCPUS;
     spec.resources.no_workspace = true;
     spec.resources.network = false;
     spec

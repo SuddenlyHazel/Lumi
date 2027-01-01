@@ -48,7 +48,7 @@ struct Candidate {
 }
 
 enum Launch<'a> {
-    Wake,
+    Wake(&'static str),
     Recover,
     Install {
         job: &'a Deployment,
@@ -374,6 +374,12 @@ impl Pool {
             )
             .await?,
         )?;
+        let reason = match &launch {
+            Launch::Wake(why) => *why,
+            Launch::Recover => "deployment recovery",
+            Launch::Install { bundle: None, .. } => "rollback",
+            Launch::Install { .. } => "publish",
+        };
         let (link, bytes) = match launch {
             Launch::Install {
                 job,
@@ -394,7 +400,7 @@ impl Pool {
                     .await?;
                 (link, bytes)
             }
-            Launch::Wake | Launch::Recover => {
+            Launch::Wake(_) | Launch::Recover => {
                 let link = self.attach(u, boot.network).await?;
                 let mut request = json!({"commit":commit});
                 if matches!(launch, Launch::Recover) {
@@ -409,11 +415,16 @@ impl Pool {
         let receipt: Receipt = serde_json::from_slice(&bytes)?;
         ensure!(receipt.commit == commit, "Unexpected published Git commit.");
         live.prefs.network = network;
-        self.register(u, live, boot.port, link).await
+        self.register(u, live, boot.port, link, reason).await
     }
 
-    pub(super) async fn wake_release(&self, u: &Unit, live: &mut Live) -> Result<()> {
-        self.reopen(u, live, Launch::Wake).await
+    pub(super) async fn wake_release(
+        &self,
+        u: &Unit,
+        live: &mut Live,
+        reason: &'static str,
+    ) -> Result<()> {
+        self.reopen(u, live, Launch::Wake(reason)).await
     }
 
     async fn reopen(&self, u: &Unit, live: &mut Live, launch: Launch<'_>) -> Result<()> {

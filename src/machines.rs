@@ -156,7 +156,7 @@ impl Default for Preferences {
 /// The host keeps these handles across app server restarts. Each VM boot
 /// gets a fresh flag so a late proxy failure only affects the original boot.
 struct Running {
-    boot_id: uuid::Uuid,
+    boot: crate::operations::Boot,
     inspection: Option<(Instant, Value)>,
     /// Keep this boot counted until its handles drop.
     _registration: capacity::Registration,
@@ -559,6 +559,7 @@ impl Pool {
         live: &mut Live,
         port: u16,
         link: network::Link,
+        reason: &'static str,
     ) -> Result<()> {
         let id = unit.id;
         let prefs = Preferences {
@@ -573,7 +574,7 @@ impl Pool {
             self.listen(id, &link);
         }
         live.running = Some(Running {
-            boot_id: uuid::Uuid::new_v4(),
+            boot: crate::operations::Boot::new(id, reason),
             inspection: None,
             _registration: capacity::Registration::new(&self.0.registered),
             port,
@@ -607,7 +608,7 @@ impl Pool {
         self.ensure_open()?;
         live.begin_wake();
         let start = Instant::now();
-        let result = self.boot(u, live, editing).await;
+        let result = self.boot(u, live, editing, reason).await;
         crate::monitor::wake(start.elapsed(), result.is_ok());
         crate::operations::event(
             Some(u.id),
@@ -639,9 +640,15 @@ impl Pool {
         result
     }
 
-    async fn boot(&self, u: &Unit, live: &mut Live, editing: bool) -> Result<()> {
+    async fn boot(
+        &self,
+        u: &Unit,
+        live: &mut Live,
+        editing: bool,
+        reason: &'static str,
+    ) -> Result<()> {
         if u.published {
-            return self.wake_release(u, live).await;
+            return self.wake_release(u, live, reason).await;
         }
         let started = Instant::now();
         tracing::info!(project_id = %u.id, resuming = live.prefs.wakeable, "Waking project VM");
@@ -690,7 +697,7 @@ impl Pool {
                 }
                 tracing::warn!(project_id = %u.id, "Opening workspace to repair the app server");
             }
-            self.register(u, live, boot.port, link).await
+            self.register(u, live, boot.port, link, reason).await
         }
         .await;
         let duration_ms = started.elapsed().as_millis() as u64;

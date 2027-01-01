@@ -216,6 +216,12 @@ CREATE TABLE IF NOT EXISTS ops_events (
 CREATE INDEX IF NOT EXISTS ops_by_vm ON ops_events(vm,at);
 CREATE INDEX IF NOT EXISTS ops_by_time ON ops_events(at);
 
+CREATE TABLE IF NOT EXISTS ops_wakes (
+    boot TEXT PRIMARY KEY, vm TEXT NOT NULL, started INTEGER NOT NULL,
+    reason TEXT NOT NULL, duration_ms INTEGER
+) STRICT;
+CREATE INDEX IF NOT EXISTS wakes_by_vm ON ops_wakes(vm,started);
+
 CREATE TABLE IF NOT EXISTS ops_alerts (
     key TEXT PRIMARY KEY, vm TEXT, message TEXT NOT NULL,
     since INTEGER NOT NULL, resolved INTEGER

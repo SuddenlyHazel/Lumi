@@ -219,7 +219,11 @@ impl Sampler {
             }
         }
         self.previous = processes;
-        let host = json!({"cpu":busy,"cores":next.cores,"memory":total.saturating_sub(available),"total":total,
+        let uptime = fs::read_to_string("/proc/uptime")
+            .ok()
+            .and_then(|line| line.split('.').next()?.parse::<u64>().ok());
+        let kernel = fs::read_to_string("/proc/sys/kernel/osrelease").ok();
+        let host = json!({"uptime":uptime,"kernel":kernel.as_deref().map(str::trim),"kvm":crate::vm::status(),"cpu":busy,"cores":next.cores,"memory":total.saturating_sub(available),"total":total,
             "disk":(fs.f_blocks-fs.f_bfree)*fs.f_frsize,"size":fs.f_blocks*fs.f_frsize,
             "free":fs.f_bavail*fs.f_frsize,"storage":self.disk,"scanned":self.scanned});
         self.cpu = Some(next);

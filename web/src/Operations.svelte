@@ -9,6 +9,7 @@
     type Entry,
     bytes,
     percent,
+    duration,
     time,
     role,
     health,
@@ -16,6 +17,7 @@
     submit,
   } from './operations'
   import Metric from './Metric.svelte'
+  import HostInfo from './HostInfo.svelte'
 
   let { close }: { close: () => void } = $props()
   const tabs = ['Overview', 'Machines', 'Services', 'Logs', 'Storage', 'Alerts', 'Audit']
@@ -252,7 +254,9 @@
     <Metric
       title="CPU"
       value={percent(m ? m.cpu : host.cpu)}
-      note={m ? '100% per host core · 2 vCPUs assigned' : host.cores + ' logical cores'}
+      note={m
+        ? '100% per host core · ' + b.config.vcpus + ' vCPUs assigned'
+        : host.cores + ' logical cores'}
       {points}
       index={1}
       {step}
@@ -261,7 +265,7 @@
     <Metric
       title={m ? 'Resident memory' : 'Memory'}
       value={bytes(m ? m.rss : host.memory)}
-      note={m ? '2 GiB assigned to guest' : bytes(host.total) + ' total'}
+      note={m ? bytes(b.config.memory) + ' assigned to guest' : bytes(host.total) + ' total'}
       {points}
       index={2}
       {step}
@@ -403,6 +407,7 @@
         </div>
       {/each}
     </div>
+    <div class="pair"><HostInfo {board} /></div>
   {:else if selected}
     <button onclick={() => navigate('Machines')}><ArrowLeft size={14} /> All machines</button>
     {#if current}
@@ -431,6 +436,37 @@
       </div>
       <small>Owner {m.owner} · Machine {m.id}</small>
       {@render metrics(board, m)}
+      <div class="panel">
+        <div class="row">
+          <h2>Wake history</h2>
+          <button onclick={() => logs(m.id, 'lifecycle')}>Wake and stop history</button>
+        </div>
+        {#if m.wakeReason}<p>Running for {duration(m.uptime)} · Started by {m.wakeReason}</p>{/if}
+        {#if history?.wakes}
+          {const wakes = $derived(history.wakes)}
+          <p>
+            <strong>{wakes.count} {wakes.count === 1 ? 'wake' : 'wakes'}</strong> in the past {step ===
+            5
+              ? 'hour'
+              : step === 60
+                ? 'day'
+                : '30 days'} ·
+            {#if wakes.averageMs != null}
+              Average uptime {duration(wakes.averageMs / 1000)} across {wakes.completed} completed {wakes.completed ===
+              1
+                ? 'run'
+                : 'runs'}
+            {:else}No completed runs in this range{/if}
+          </p>
+          {#each wakes.reasons as item}
+            <div class="item">
+              <b>{item.reason}</b><span>{item.count}×</span><small>
+                Latest {time(item.latest)}
+              </small>
+            </div>
+          {/each}
+        {:else if !queryError}<p>Loading wake history…</p>{/if}
+      </div>
       <div class="pair">
         <div class="panel">
           <h2>Services and jobs</h2>
@@ -482,7 +518,6 @@
       <div class="panel">
         <div class="row">
           <h2>App deployments</h2>
-          <button onclick={() => logs(m.id, 'lifecycle')}>Wake and stop history</button>
         </div>
         {#each history?.deployments ?? [] as d}
           <div class="item">

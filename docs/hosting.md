@@ -313,9 +313,13 @@ The shared local account cannot open Operations. With no administrators configur
 
 **Overview** shows host CPU, memory and the filesystem containing the workspace. Host CPU reaches 100% when all logical cores are busy. For a VM, 100% means one host core. Host RAM for a VM measures its resident process memory, which includes overhead and shared pages. The **Inside the guest** reading shows what Linux inside the VM sees. Compare that with the assigned 2 vCPUs and 2 GiB of RAM.
 
+**Host information** shows the Lumi version, Linux kernel, host uptime, KVM access, agent privileges, idle timeout and running limit. **Guest allocations** adds up assigned vCPUs and memory for all drafts and active publications, including machines that have never started. If the current running limit is lower, it shows what can run together under that limit. Temporary VMs can also use slots.
+
 **Machines** lists drafts and published copies separately. Open a machine to see the largest guest processes by memory, services, connections, forwarded ports and the app’s deployments. A VM can be running with a failed web server or background job. **Services** shows the last supervisor report. Declared ports alone do not establish that a service is healthy.
 
-Lumi samples the host every five seconds, checks responding guests roughly every 20 seconds and scans storage once a minute. Inspections skip busy machines and never start a VM, take a traffic lease or reset its idle timer. Missing readings appear as gaps. The workspace database keeps five-second samples for an hour, minute averages for a day and hourly averages for 30 days.
+**Wake history** groups successful starts and resumes by cause for the selected hour, day or 30 days. For example, a forwarded connection and an app visit count separately. The current run shows its own uptime. Average uptime uses only runs that began in the selected range and have a recorded end. A crash or dropped event can leave the duration unknown. Wake history starts when the host first collects these records.
+
+Lumi samples the host every five seconds, checks responding guests roughly every 20 seconds and scans storage once a minute. Inspections skip busy machines and never start a VM, take a traffic lease or reset its idle timer. Guests can still serve traffic during inspection. Lumi discards late replies after a reboot. Missing readings appear as gaps. The workspace database keeps five-second samples for an hour, minute averages for a day and hourly averages for 30 days.
 
 **Storage** counts allocated blocks for sparse disks, suspended state, checkpoints, runtime files and the database. Hard links count once. Guest logs are part of the guest disk. This is an estimate of files in the workspace. Other directories, filesystem metadata and shared extents can affect the host’s free space.
 
@@ -327,7 +331,7 @@ Lumi samples the host every five seconds, checks responding guests roughly every
 
 **Suspend**, **Restart** and **Stop** interrupt active connections. Suspend and stop turn off always-on mode. Traffic can wake a suspended machine. Stopping revokes automatic network wake until the app starts again. An edit in progress or a different boot prevents the action. In **Storage**, a configured [VM limit](#manage-vm-capacity) can be lowered temporarily using free slots, then raised back to the configured maximum. A host restart restores that maximum. Each change needs confirmation and a reason. Keep secrets out of the reason.
 
-**Alerts** opens an incident after three consecutive dashboard readings above or at a threshold, at full capacity, or with a detected service, port or network failure. The journal records both opening and recovery. Open incidents survive a host restart. On supported browsers **Notify me in this tab** sends a browser notification for new incidents while Operations stays open. Use the monitoring listener for unattended monitoring.
+**Alerts** opens an incident after three consecutive readings at or above a threshold, at full capacity, or with a detected service, port or network failure. A web service or job failure must appear in three separate guest reports from the same boot. Refreshing the page does not advance this count. The journal records both opening and recovery. Open incidents survive a host restart. On supported browsers **Notify me in this tab** sends a browser notification for new incidents while Operations stays open. Use the monitoring listener for unattended monitoring.
 
 ## Monitor the host
 

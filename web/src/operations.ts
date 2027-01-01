@@ -18,6 +18,8 @@ export type Machine = {
   editing?: boolean
   lastActive?: number
   boot?: string
+  uptime?: number
+  wakeReason?: string
   leases?: number
   cpu?: number
   rss?: number
@@ -53,7 +55,17 @@ export type Board = {
   private: boolean
   connections: number
   drops: number
+  config: {
+    version: string
+    agentPrivileges: string
+    idleSeconds: number
+    vcpus: number
+    memory: number
+  }
   host: {
+    uptime?: number
+    kernel?: string
+    kvm: string
     cpu?: number
     cores: number
     memory: number
@@ -80,6 +92,12 @@ export type Board = {
 export type Point = [number, number | null, number, number]
 export type History = {
   points: Point[]
+  wakes?: {
+    count: number
+    completed: number
+    averageMs: number | null
+    reasons: { reason: string; count: number; latest: number }[]
+  }
   deployments: { id: string; kind: string; status: string; startedAt: number; version: number }[]
 }
 export type Entry = {
@@ -130,4 +148,17 @@ export async function submit<T>(path: string, data: object, signal?: AbortSignal
   if (!response.ok)
     throw Error((await response.text()) || 'Unavailable. Check permissions and machine state.')
   return response.json()
+}
+
+export function duration(seconds?: number) {
+  if (seconds == null) return '—'
+  if (seconds < 1 && seconds > 0) return '<1s'
+  const d = Math.floor(seconds / 86400),
+    h = Math.floor(seconds / 3600) % 24,
+    m = Math.floor(seconds / 60) % 60,
+    s = Math.floor(seconds) % 60
+  if (d) return d + 'd ' + h + 'h'
+  if (h) return h + 'h ' + m + 'm'
+  if (m) return m + 'm ' + s + 's'
+  return s + 's'
 }
