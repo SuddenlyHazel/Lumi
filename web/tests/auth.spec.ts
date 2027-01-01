@@ -140,6 +140,8 @@ test('the studio keeps projects and AI usage private to each signed-in user', as
   for (const path of [
     '/api/projects/' + id + '/app',
     '/api/projects/' + id + '/runtime',
+    '/api/projects/' + id + '/services',
+    '/api/projects/' + id + '/services?published=true',
     '/api/projects/' + id + '/versions',
     '/api/projects/' + id + '/versions/1',
     '/api/preview/' + id + '/index.html',
@@ -148,7 +150,9 @@ test('the studio keeps projects and AI usage private to each signed-in user', as
     expect((await request.get(base + path, { maxRedirects: 0 })).status(), path).toBe(404)
   }
   const { vm } = await (await request.get(base + '/api/status')).json()
-  for (const action of vm ? ['runtime', 'agent', 'versions/1/restore'] : []) {
+  for (const action of vm
+    ? ['runtime', 'services', 'services?published=true', 'agent', 'versions/1/restore']
+    : []) {
     const attempt = await request.post(base + '/api/projects/' + id + '/' + action, {
       data: { revision: 1, prompt: 'Read the app', action: 'stop' },
     })

@@ -250,15 +250,25 @@ mod projects {
         change(async move { pool.publish(id, input.revision, user.id).await }).await
     }
 
+    #[derive(Deserialize)]
+    pub struct Unpublish {
+        revision: i64,
+        release: Option<String>,
+    }
+
     pub async fn unpublish(
         Extension(pool): Extension<Pool>,
         Extension(auth): Extension<Auth>,
         Extension(user): Extension<User>,
         Path(id): Path<MachineId>,
-        Json(input): Json<Revision>,
+        Json(input): Json<Unpublish>,
     ) -> ProjectResult {
         signed_in(&auth)?;
-        change(async move { pool.unpublish(id, input.revision, user.id, auth).await }).await
+        change(async move {
+            pool.unpublish(id, input.revision, user.id, auth, input.release)
+                .await
+        })
+        .await
     }
 
     pub async fn undo(
@@ -275,6 +285,37 @@ mod projects {
         Json(input): Json<Revision>,
     ) -> ProjectResult {
         change(async move { pool.restore(id, Some(number), input.revision).await }).await
+    }
+
+    #[derive(Deserialize)]
+    pub struct Target {
+        #[serde(default)]
+        published: bool,
+    }
+
+    pub async fn services(
+        Extension(pool): Extension<Pool>,
+        Extension(auth): Extension<Auth>,
+        Path(id): Path<MachineId>,
+        axum::extract::Query(target): axum::extract::Query<Target>,
+    ) -> ProjectResult {
+        if target.published {
+            signed_in(&auth)?;
+        }
+        Ok(Json(pool.services(id, target.published, None).await?))
+    }
+
+    pub async fn service_action(
+        Extension(pool): Extension<Pool>,
+        Extension(auth): Extension<Auth>,
+        Path(id): Path<MachineId>,
+        axum::extract::Query(target): axum::extract::Query<Target>,
+        Json(input): Json<crate::machines::ServiceAction>,
+    ) -> ProjectResult {
+        if target.published {
+            signed_in(&auth)?;
+        }
+        change(async move { pool.services(id, target.published, Some(input)).await }).await
     }
 
     pub async fn runtime(
@@ -549,6 +590,10 @@ fn router(site: Workspace, auth: Auth) -> Router {
     #[cfg(feature = "microvm")]
     let project = project
         .route("/forwards", get(projects::forwards))
+        .route(
+            "/services",
+            get(projects::services).post(projects::service_action),
+        )
         .route("/publication", get(projects::publication))
         .route("/publish", post(projects::publish))
         .route("/unpublish", post(projects::unpublish))

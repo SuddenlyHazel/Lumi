@@ -421,6 +421,25 @@ pub fn operation(id: MachineId, action: Operation) -> Result<ExitCode> {
                 Duration::from_mins(3),
             );
         }
+        Operation::Services => {
+            // This read must never start a VM or delay its retirement indefinitely.
+            rt.connect_machine(name)?;
+            let mut request = String::new();
+            io::stdin().take(512).read_to_string(&mut request)?;
+            let (code, out, _) = rt.exec_with_options(
+                name,
+                guest(&["python3", "-I", "/opt/lumi/serve.py", "services", &request]),
+                ExecOptions {
+                    timeout: Some(Duration::from_secs(3)),
+                    ..Default::default()
+                },
+            )?;
+            ensure!(
+                code == 0 && out.len() <= 65536,
+                "Service status unavailable"
+            );
+            io::stdout().write_all(&out)?;
+        }
         Operation::Serve | Operation::Status => {
             rt.connect_machine(name)?;
             let command = if action == Operation::Serve {
@@ -539,7 +558,7 @@ fn worker_error(action: Operation, code: Option<i32>) -> ProjectError {
             "Could not restore this version. Check its dependencies and start command.",
         ),
         (Operation::Release, true) => ProjectError::Conflict(
-            "Could not publish this version. Check its dependencies and start command.",
+            "Could not publish this version. Check dependencies, startup and service ports.",
         ),
         _ => ProjectError::Unavailable("The app runtime is unavailable. Please try again."),
     }

@@ -27,6 +27,7 @@ pub enum Operation {
     Serve,
     Check,
     Status,
+    Services,
 }
 
 // Contains the one-boot handshake values. Keep them out of Debug output.

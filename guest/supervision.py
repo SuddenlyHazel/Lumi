@@ -29,7 +29,7 @@ def validate(config):
                 or spec.get("restart") != "always"):
             raise ValueError("Use a command or a named job with restart set to always")
         name = spec.get("name")
-        if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", name) or name in names:
+        if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", name) or name in names:
             raise ValueError("Use unique job names with lowercase letters, digits and hyphens")
         names.add(name)
         if "tcpExport" in spec:
