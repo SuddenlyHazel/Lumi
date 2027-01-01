@@ -46,6 +46,7 @@ function project(t) {
   const services = []
   const forms = []
   const mcpCalls = []
+  const installs = []
   async function run(accepted, prompt, ...outputs) {
     const manager = openProject(directory, accepted?.leaf, accepted?.id)
     const requests = []
@@ -55,6 +56,10 @@ function project(t) {
       state,
       context: 'Current project and brief: Test project',
       prompt,
+      installPackages: async (id) => {
+        installs.push(id)
+        return { installed: true }
+      },
       mcpTool: async (name, args) => {
         mcpCalls.push({ name, args })
         return JSON.stringify(name === 'request_port' ? { status: 'staged' } : services)
@@ -81,8 +86,42 @@ function project(t) {
     assert.equal(outputs.length, 0)
     return { leaf, id: manager.getSessionId(), requests }
   }
-  return { run, state, activity, forms, services, mcpCalls }
+  return { run, state, activity, forms, services, mcpCalls, installs }
 }
+
+test('only an online extended turn offers the system package tool', async (t) => {
+  const { run, state, installs, mcpCalls } = project(t)
+  const offered = (r) => r.requests[0].tools.find((tool) => tool.name === 'install_packages')
+  const standard = await run(null, 'Inspect', say('Ready'))
+  assert.equal(offered(standard), undefined)
+  assert.match(
+    JSON.stringify(standard.requests[0].input),
+    /System package installation is disabled/,
+  )
+  state.installPackages = true
+  state.network = false
+  const offline = await run(standard, 'Inspect', say('Offline'))
+  assert.equal(offered(offline), undefined)
+  state.network = true
+  const extended = await run(
+    offline,
+    'Use Lua',
+    {
+      type: 'function_call',
+      name: 'install_packages',
+      arguments: JSON.stringify({ packages: ['lua5.4', 'liblua5.4-dev'] }),
+      call_id: 'call_lua',
+      id: 'fc_lua',
+    },
+    say('Installed'),
+  )
+  assert.deepEqual(offered(extended).parameters.required, ['packages'])
+  assert.deepEqual(installs, ['call_lua'])
+  assert.deepEqual(mcpCalls, [])
+  assert.match(JSON.stringify(extended.requests[1].input), /Packages installed in the draft/)
+  state.installPackages = false
+  assert.equal(offered(await run(extended, 'Inspect', say('Ready'))), undefined)
+})
 
 test('Pi imports existing chat, persists tool results, and resumes the accepted turn', async (t) => {
   const { run, activity } = project(t)

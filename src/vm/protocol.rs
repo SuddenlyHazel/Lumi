@@ -19,6 +19,7 @@ pub enum Operation {
     Stop,
     StopRunning,
     Agent,
+    InstallPackages,
     ReadGit,
     Sync,
     Restore,

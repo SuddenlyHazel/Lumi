@@ -25,7 +25,9 @@ Pi can run shell commands, install packages, compile code and test your app. Pi 
 
 ### Can I use Rust?
 
-Yes. Python is optional. A [custom server](#run-a-custom-server) must run as a regular user in the Linux VM and start listening on `0.0.0.0:8080` within about 20 seconds. The [default VM image](../guest/Containerfile) leaves out Rust, Cargo, Go and Java. Pi can install tools in its home directory if they support installation without administrator access. Downloads require [Network access](hosting.md#keep-one-app-running-or-change-its-network-access), which allows public services and blocks private IP addresses.
+Yes. Python is optional. A [custom server](#run-a-custom-server) must run as a regular user in the Linux VM and start listening on `0.0.0.0:8080` within about 20 seconds.
+
+The [default VM image](../guest/Containerfile) leaves out Rust, Cargo, Go and Java. Pi can install tools in its home directory without administrator access. If your operator [allows Debian packages](hosting.md#let-pi-install-debian-packages), Pi can also install tools such as `rustc`, `cargo` or `golang-go` and native libraries such as `libsqlite3-dev` in the draft. Downloads require [Network access](hosting.md#keep-one-app-running-or-change-its-network-access), which allows public services and blocks private IP addresses.
 
 A Rust toolchain installed in the draft stays there. The published app runs in a separate VM. When Lumi runs [installation steps](#keep-dependencies-across-edits) during a publish or restore, they share a 35-second limit. A clean Rust build can take longer. Restoring changes to Rust source, `Cargo.toml` or `Cargo.lock` alone won’t trigger a rebuild.
 
@@ -307,6 +309,8 @@ Lumi’s proxy removes the browser’s `Authorization` header before forwarding 
 ## Keep dependencies across edits
 
 During an edit, Pi installs packages directly in the project VM. They survive restarts and carry over to forks. A published app starts in a fresh VM. **Before publishing, ask Pi to record the dependencies and setup steps in the project root.** Lumi also uses these files when you select **Undo** or restore a version from **History**.
+
+Only Pi can request Debian packages during a draft edit. The setup commands below run as a regular user, including on hosts with extended privileges enabled. If the app needs a shared library at runtime, ask Pi to bundle it with the app or build an executable that runs on the default image.
 
 | File | What Lumi runs when you publish or restore code |
 | --- | --- |

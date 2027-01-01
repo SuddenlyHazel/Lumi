@@ -678,7 +678,9 @@ pub async fn serve(site: Workspace, config: crate::hosting::Config) -> Result<()
             .transpose()
             .context("Invalid LUMI_MAX_RUNNING_MACHINES.")?;
         let forwards = crate::machines::Forwards::load(reserved)?;
-        let pool = crate::machines::Pool::new(site.clone(), forwards).with_limit(limit)?;
+        let pool = crate::machines::Pool::new(site.clone(), forwards)
+            .with_agent_privileges(config.agent_privileges)
+            .with_limit(limit)?;
         let readiness = crate::monitor::start(monitor, &site, pool.clone(), draining.clone());
         (pool, readiness)
     };
@@ -707,6 +709,7 @@ pub async fn serve(site: Workspace, config: crate::hosting::Config) -> Result<()
     tracing::info!(
         port = listener.local_addr()?.port(),
         sign_in,
+        agent_privileges = ?config.agent_privileges,
         "Workspace ready"
     );
     let url = config

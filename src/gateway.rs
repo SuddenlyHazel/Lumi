@@ -4,6 +4,7 @@ use crate::usage::Meter;
 use reqwest::{Client, StatusCode};
 use secrecy::{ExposeSecret, SecretString};
 use std::{
+    collections::HashMap,
     env, fs,
     path::PathBuf,
     time::{Duration, Instant},
@@ -114,6 +115,29 @@ pub struct Gateway {
     client: Client,
     key: SecretString,
     meter: Meter,
+    installs: InstallCalls,
+}
+
+/// Bind the privileged action to the provider's final tool arguments. The
+/// guest can redeem a call once, only in this turn and before the next request.
+#[derive(Default)]
+struct InstallCalls(HashMap<String, crate::vm::Packages>);
+
+impl InstallCalls {
+    fn observe(&mut self, event: &Value) {
+        let item = &event["item"];
+        if event["type"] == "response.output_item.done"
+            && item["type"] == "function_call"
+            && item["name"] == "install_packages"
+            && let Some(id) = item["call_id"].as_str()
+            && (1..=256).contains(&id.len())
+            && let Some(raw) = item["arguments"].as_str()
+            && raw.len() <= 4096
+            && let Ok(packages) = serde_json::from_str(raw)
+        {
+            self.0.insert(id.to_owned(), packages);
+        }
+    }
 }
 
 // A turn can drop a model future while waiting for headers or a stream chunk.
@@ -137,6 +161,10 @@ impl Drop for RequestLog {
 }
 
 impl Gateway {
+    pub fn take_install(&mut self, id: &str) -> Option<crate::vm::Packages> {
+        self.installs.0.remove(id)
+    }
+
     fn endpoint(&self) -> Result<reqwest::Url> {
         // Offline integration tests drive the real Pi transport from loopback.
         // Never forward a configured provider credential to the fixture.
@@ -155,6 +183,7 @@ impl Gateway {
     pub fn new(site: Workspace, user_id: String, project: MachineId) -> Result<Self> {
         Ok(Self {
             meter: Meter::new(site, user_id, project),
+            installs: InstallCalls::default(),
             key: credential().context("Add an OpenAI key on this server to start building.")?,
             client: Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
@@ -171,12 +200,13 @@ impl Gateway {
         reasoning_tokens = Empty, otel.status_code = Empty,
     ))]
     pub async fn respond(
-        &self,
+        &mut self,
         params: Value,
         io: &mut (impl AsyncWrite + Unpin),
         id: &Value,
         request_index: u64,
     ) -> Result<Value> {
+        self.installs.0.clear();
         let mut log = RequestLog {
             started: Instant::now(),
             outcome: "cancelled",
@@ -229,7 +259,7 @@ impl Gateway {
     }
 
     async fn relay(
-        &self,
+        &mut self,
         mut response: reqwest::Response,
         model: &str,
         io: &mut (impl AsyncWrite + Unpin),
@@ -238,6 +268,7 @@ impl Gateway {
     ) -> Result<Value> {
         let mut request = self.meter.begin(model).await;
         let mut decoder = Decoder::default();
+        let mut installs = InstallCalls::default();
         loop {
             let bytes = match response.chunk().await {
                 Ok(Some(bytes)) => bytes,
@@ -272,6 +303,7 @@ impl Gateway {
                     log.outcome = outcome;
                     anyhow::anyhow!("OpenAI stopped before finishing the response.")
                 })?;
+                installs.observe(&event);
                 crate::agent::send(
                     io,
                     json!({"jsonrpc":"2.0","method":"_lumi/event",
@@ -280,6 +312,7 @@ impl Gateway {
                 .await
                 .inspect_err(|_| log.outcome = "relay_failed")?;
                 if done {
+                    self.installs = installs;
                     log.outcome = "completed";
                     return Ok(json!({"status":200}));
                 }
@@ -299,6 +332,7 @@ mod tests {
                 client: Client::new(),
                 key: SecretString::from("lumi-test-only"),
                 meter: Meter::new(site, "private-user".into(), MachineId::ephemeral()),
+                installs: InstallCalls::default(),
             }
         }
     }
@@ -313,7 +347,7 @@ mod tests {
             .with_ansi(false)
             .with_writer(std::sync::Mutex::new(fs::File::create(&file)?))
             .finish();
-        let gateway = Gateway::fixture(Workspace::open(dir.path())?);
+        let mut gateway = Gateway::fixture(Workspace::open(dir.path())?);
         // Rejected before making a network request.
         let result = gateway
             .respond(
@@ -334,6 +368,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_a_completed_model_call_authorizes_one_install() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut gateway = Gateway::fixture(Workspace::open(dir.path())?);
+        let args = json!({"packages":["lua5.4","liblua5.4-dev"]});
+        let event = |kind, name, id, arguments: &Value| {
+            let event = json!({"type":kind,"item":{"type":"function_call","name":name,
+                "call_id":id,"arguments":arguments.to_string()}});
+            format!("data: {event}\n\n")
+        };
+        let done = "response.output_item.done";
+        let mut body = event(done, "install_packages", "ok", &args);
+        body += &event(done, "bash", "wrong", &args);
+        body += &event(
+            "response.output_item.added",
+            "install_packages",
+            "partial",
+            &args,
+        );
+        body += &event(
+            done,
+            "install_packages",
+            "options",
+            &json!({"packages":["--help"]}),
+        );
+        for completed in [false, true] {
+            if completed {
+                body += "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
+            }
+            let mut log = RequestLog {
+                started: Instant::now(),
+                outcome: "cancelled",
+            };
+            gateway
+                .relay(
+                    axum::http::Response::new(body.clone()).into(),
+                    "test",
+                    &mut tokio::io::sink(),
+                    &json!(1),
+                    &mut log,
+                )
+                .await?;
+            for rejected in ["unknown", "wrong", "partial", "options"] {
+                assert!(gateway.take_install(rejected).is_none());
+            }
+            let packages = gateway.take_install("ok");
+            assert_eq!(packages.is_some(), completed);
+            if let Some(packages) = packages {
+                assert_eq!(json!(packages), args);
+                assert!(gateway.take_install("ok").is_none());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn relay_records_usage_only_for_complete_events() -> Result<()> {
         let event = json!({"type":"response.completed","response":{
             "status":"completed","usage":{"input_tokens":34,"output_tokens":8}
@@ -349,7 +438,7 @@ mod tests {
         ] {
             let dir = tempfile::tempdir()?;
             let site = Workspace::open(dir.path())?;
-            let gateway = Gateway::fixture(site.clone());
+            let mut gateway = Gateway::fixture(site.clone());
             let response = axum::http::Response::new(body).into();
             let mut log = RequestLog {
                 started: Instant::now(),

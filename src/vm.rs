@@ -19,6 +19,8 @@ use std::{
 mod branches;
 pub(crate) use branches::reap;
 pub(crate) mod cli;
+mod packages;
+pub(crate) use packages::Packages;
 mod protocol;
 mod secrets;
 
@@ -114,6 +116,9 @@ fn guest(args: &[&str]) -> Vec<String> {
         "--reuid=1000",
         "--regid=1000",
         "--clear-groups",
+        // Installed tools must not confer privileges on Pi or an app,
+        // including after a fork or a return to standard mode.
+        "--no-new-privs",
         "/usr/local/bin/lumi-env",
         "/usr/bin/env",
     ]
@@ -142,8 +147,12 @@ fn exec(rt: &EmbeddedRuntime, name: &str, cmd: Vec<String>) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-// These modules can remain loaded across a warm resume. Check the installed
-// versions before replacing them, so a change forces a cold boot.
+// These modules and the privileges of running processes survive a warm
+// resume. Check both before replacing files, so changes force a cold boot.
+fn guest_launch() -> String {
+    guest(&[]).join("\0")
+}
+
 const RESIDENT_MODULES: &[(&str, &[u8])] = &[
     ("network.py", include_bytes!("../guest/network.py")),
     ("publication.py", include_bytes!("../guest/publication.py")),
@@ -172,7 +181,9 @@ fn install(rt: &EmbeddedRuntime, name: &str) -> Result<()> {
             include_bytes!("../web/dist/runtime/echarts.js"),
         ),
     ];
-    for (file, data) in FILES.iter().chain(RESIDENT_MODULES) {
+    let launch = guest_launch();
+    let signature = ("guest-launch", launch.as_bytes());
+    for (file, data) in FILES.iter().chain(RESIDENT_MODULES).chain([&signature]) {
         rt.write_file(
             name,
             &format!("/opt/debian/opt/lumi/{file}"),
@@ -202,6 +213,7 @@ fn resume_compatible(read: impl Fn(&str) -> Option<Vec<u8>>) -> bool {
     // The package lock ships in the tools bundle and is never overwritten here.
     read("package-lock.json").as_deref()
         == Some(include_bytes!("../guest/package-lock.json").as_slice())
+        && read("guest-launch").as_deref() == Some(guest_launch().as_bytes())
         && RESIDENT_MODULES
             .iter()
             .all(|&(file, expected)| read(file).as_deref() == Some(expected))
@@ -386,6 +398,7 @@ pub fn operation(id: MachineId, action: Operation) -> Result<ExitCode> {
                 println!("{paused}");
             }
         }
+        Operation::InstallPackages => return packages::install(&rt, name),
         Operation::Agent => {
             rt.connect_machine(name)?;
             return relay(
@@ -548,6 +561,11 @@ fn run(mut command: Command, action: Operation, input: Option<Value>) -> Result<
 }
 
 fn worker_error(action: Operation, code: Option<i32>) -> ProjectError {
+    if action == Operation::InstallPackages
+        && let Some(code) = code
+    {
+        return packages::error(code);
+    }
     if code == Some(i32::from(MISSING_SOURCE)) {
         return ProjectError::Unavailable(
             "The saved code is missing. Recover the VM disk from a backup.",
@@ -617,11 +635,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn warm_resume_requires_matching_modules_and_package_lock() {
+    fn warm_resume_requires_matching_launch_settings_modules_and_package_lock() {
         let guest = Path::new(env!("CARGO_MANIFEST_DIR")).join("guest");
-        let current = |file: &str| fs::read(guest.join(file)).ok();
+        let current = |file: &str| match file {
+            "guest-launch" => Some(guest_launch().into_bytes()),
+            _ => fs::read(guest.join(file)).ok(),
+        };
         assert!(resume_compatible(current));
         for stale in [
+            "guest-launch",
             "package-lock.json",
             "network.py",
             "publication.py",
