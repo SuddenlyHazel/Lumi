@@ -22,7 +22,7 @@ Lumi stores the workspace in `.lumi` under the current directory. Start it from 
 
 Sign in, open your draft, and select **Publish**. Review any [forwarded ports](docs/hosting.md#forward-a-published-service) before confirming the version. Direct connections to these ports bypass Lumi sign-in.
 
-Everyone signed in to the workspace can open the published app. It runs in a separate VM with its own data. Your draft stays private, and you decide when to publish updates. By default, everyone using the published app can read and change its built-in records and files.
+Everyone signed in to the workspace can open the published app. It runs in a separate VM with its own data. Your draft stays private, and you decide when to publish updates. You can [check progress and diagnose a failed deployment](docs/README.md#check-a-deployment) or [roll back to a saved release](docs/README.md#roll-back-a-published-app). By default, everyone using the published app can read and change its built-in records and files.
 
 ## Documentation
 

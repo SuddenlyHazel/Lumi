@@ -70,6 +70,8 @@
   let hasVM = $derived(host.agent.ready || host.vm?.status === 'KVM accessible')
   let app = $state<AppState>()
   let text = $state('')
+  const promptLimit = 6000
+  let composer = $state<HTMLTextAreaElement>()
   let pending = $state('')
   let messages = $state<string[]>([])
   let requests = $state<ConnectionRequest[]>([])
@@ -282,6 +284,14 @@
     if (thread) thread.scrollTop = thread.scrollHeight
   }
 
+  async function draftFix(prompt: string) {
+    expanded = true
+    text = text ? text + '\n\n' + prompt : prompt
+    await scroll()
+    composer?.focus()
+    composer?.setSelectionRange(text.length, text.length)
+  }
+
   // Stop disconnects this browser before the guest finishes cleaning up.
   // Reload only after the edit lock is released. A save already in progress
   // can still succeed, in which case the next message needs its new revision.
@@ -470,17 +480,17 @@
           {/if}
         {/if}
       </div>
-      {#if signedIn && hasVM}
-        <button
-          class="publish"
-          title="Publish app"
-          aria-label="Publish"
-          disabled={running || waiting}
-          onclick={() => publish?.open()}
-        >
-          <Upload size={16} />Publish
-        </button>
-      {/if}
+    {/if}
+    {#if signedIn && hasVM && app}
+      <button
+        class="publish"
+        title="Publish app"
+        aria-label="Publish"
+        disabled={running || waiting}
+        onclick={() => publish?.open()}
+      >
+        <Upload size={16} />Publish
+      </button>
     {/if}
     {@render appearancePicker()}
     <button
@@ -528,6 +538,8 @@
   {#if signedIn && hasVM && app}
     <PublishDialog
       services={() => showServices(project, true)}
+      fix={agent.ready ? draftFix : undefined}
+      remaining={promptLimit - text.length - (text ? 2 : 0)}
       bind:this={publish}
       {project}
       {app}
@@ -708,7 +720,8 @@
               ? 'Ask for a change…'
               : 'Describe your app…'}
           rows="3"
-          maxlength="6000"
+          maxlength={promptLimit}
+          bind:this={composer}
           bind:value={text}
           disabled={running || !!changing || !agent.ready || !app}
           onkeydown={(e) => {
