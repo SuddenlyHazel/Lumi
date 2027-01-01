@@ -103,8 +103,11 @@ class Job:
         self.healthy = self.missing = self.next_start = self.killing = None
         self.event("starting")
         try:
+            # One-shot commands retain the app's process group, so teardown
+            # still catches descendants after their shell has exited.
             self.proc = subprocess.Popen(self.command, shell=True, env=self.env,
-                                         stdin=subprocess.DEVNULL, process_group=0)
+                                         stdin=subprocess.DEVNULL,
+                                         process_group=0 if self.supervised else -1)
         except OSError:
             self.failed(now, "launch")
 
@@ -116,6 +119,8 @@ class Job:
             self.proc = None
             self.event("finished" if code == 0 else "failed")
             return
+        if reason == "exit":
+            self.event("exited")
         # The shell may have exited before its children. Retire the group
         # before starting another copy, without stalling sibling jobs.
         if self.proc:
@@ -195,19 +200,26 @@ class Supervisor:
                     jobs=[job.report(now) for job in self.jobs])
 
     def close(self):
-        active = [j.proc for j in self.jobs if j.proc]
+        active = [j.proc for j in self.jobs if j.supervised and j.proc]
+        one_shots = [j.proc for j in self.jobs if not j.supervised and j.proc]
+        for child in one_shots:
+            child.terminate()
         for child in active:
             send(child.pid, signal.SIGTERM)
         deadline = time.monotonic() + 1
-        while active and time.monotonic() < deadline:
+        while (active or one_shots) and time.monotonic() < deadline:
+            one_shots = [child for child in one_shots if child.poll() is None]
             for child in active.copy():
                 child.poll()
                 try:
                     os.killpg(child.pid, 0)
                 except ProcessLookupError:
                     active.remove(child)
-            if active:
+            if active or one_shots:
                 time.sleep(0.03)
+        for child in one_shots:
+            child.kill()
+            child.wait(timeout=0.5)
         for child in active:
             send(child.pid, signal.SIGKILL)
             child.wait(timeout=0.5)

@@ -372,12 +372,14 @@ def control(action):
     while time.monotonic() < deadline:
         if proc.poll() is not None:
             break
-        if ready() and (action != "publish" or publish_ready()):
+        if (action != "publish" or publish_ready()) and ready():
             return 0
         time.sleep(0.1)
     if proc.poll() is None:
         stop(proc.pid)
     state_file.unlink(missing_ok=True)
+    if action == "publish":
+        raise RuntimeError(f"Check the web server and declared service ports. See {log}.")
     raise RuntimeError(f"App did not start on port {PORT}. See {log}.")
 
 

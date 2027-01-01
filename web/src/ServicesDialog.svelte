@@ -9,6 +9,7 @@
     starting: 'Starting',
     running: 'Running',
     listening: 'Listening',
+    exited: 'Exited',
     retrying: 'Retrying',
     failed: 'Failed',
     finished: 'Finished',

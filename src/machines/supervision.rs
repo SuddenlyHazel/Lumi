@@ -34,6 +34,7 @@ enum State {
     Starting,
     Running,
     Listening,
+    Exited,
     Retrying,
     Failed,
     Finished,
@@ -165,13 +166,20 @@ impl Pool {
         let report = if live.running.is_some() {
             let required = retry.is_some();
             let root = self.root(unit.id).await?;
-            let result = invoke(
-                root,
-                unit.id,
-                Operation::Services,
-                Some(retry.unwrap_or(Value::Null)),
+            // Include connecting the worker in the bound, even if the guest
+            // never reaches the inner three-second exec timeout.
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                invoke(
+                    root,
+                    unit.id,
+                    Operation::Services,
+                    Some(retry.unwrap_or(Value::Null)),
+                ),
             )
             .await
+            .context(ProjectError::Unavailable("Service status unavailable."))
+            .and_then(|reply| reply)
             .and_then(|bytes| parse_report(&bytes));
             if required { Some(result?) } else { result.ok() }
         } else {

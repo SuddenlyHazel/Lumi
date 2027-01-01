@@ -1,7 +1,9 @@
 """Check process groups with real sockets and retry deadlines with a manual clock."""
 import os
 from pathlib import Path
+import signal
 import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -20,6 +22,53 @@ def config(*specs, port=1883):
 
 
 class Services(unittest.TestCase):
+    def test_broker_restart_leaves_dashboard_and_sibling_in_place(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            endpoint = root / "services.sock"
+            # Run the real server loop in its own session, as serve.control does.
+            program = """
+import serve, sys
+from pathlib import Path
+serve.CONTROL = Path(sys.argv[1])
+serve.PORT = 0
+serve.serve({"jobs": [
+    {"name": "broker", "command": "echo $$ > broker.pid; exec sleep 30", "restart": "always"},
+    "echo $$ > sibling.pid; exec sleep 30"
+]})
+"""
+            with subprocess.Popen([sys.executable, "-c", program, directory], cwd=root,
+                                  env=dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parent)),
+                                  start_new_session=True) as app:
+                try:
+                    def pid(name):
+                        return int((root / (name + ".pid")).read_text())
+
+                    def wait_for_running(retries, previous=None):
+                        for _ in range(100):
+                            self.assertIsNone(app.poll())
+                            try:
+                                report = jobs.query(endpoint)
+                                job = report["jobs"][0]
+                                current, sibling = pid("broker"), pid("sibling")
+                                if (job["state"] == "running" and job["retries"] == retries
+                                        and current != previous):
+                                    return report["generation"], current, sibling
+                            except (FileNotFoundError, ConnectionRefusedError, ValueError):
+                                pass  # The socket and PID files may still be opening.
+                            time.sleep(0.04)
+                        self.fail("Broker did not start")
+
+                    generation, first, sibling = wait_for_running(0)
+                    os.kill(first, signal.SIGKILL)
+                    recovered, _, current_sibling = wait_for_running(1, first)
+                    self.assertEqual(recovered, generation)
+                    self.assertEqual(current_sibling, sibling)
+                    os.kill(sibling, 0)
+                finally:
+                    app.terminate()
+                    app.wait(timeout=4)
+
     def test_invalid_jobs(self):
         jobs.validate(config("echo once", broker()))
         for specs in [[broker(), broker()], [broker(name="")], [" "], [broker(command="")],
@@ -42,6 +91,7 @@ class Services(unittest.TestCase):
                 item.proc.wait(2)
                 item.tick(0, {})
             self.assertEqual(once.state, "finished")
+            self.assertEqual([event["state"] for event in job.events], ["starting", "exited", "retrying"])
             for now in (1, 3, 7):
                 self.assertEqual(job.next_start, now)
                 job.tick(now, {})
@@ -84,6 +134,8 @@ class Services(unittest.TestCase):
         job.start(0)
         sibling.start(0)
         pid = sibling.proc.pid
+        self.assertEqual(os.getpgid(pid), os.getpgrp())
+        self.assertEqual(os.getpgid(job.proc.pid), job.proc.pid)
         for _ in range(100):
             job.tick(1, jobs.listeners())
             if job.state == "listening":
