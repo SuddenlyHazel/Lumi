@@ -206,6 +206,23 @@ fn stop_connected(rt: &EmbeddedRuntime, name: &str) -> Result<()> {
     Ok(())
 }
 
+// A resumed process keeps its loaded modules even after install replaces the
+// files on disk. Check them before installation so changed tools get a cold boot.
+fn resume_compatible(read: impl Fn(&str) -> Option<Vec<u8>>) -> bool {
+    const FILES: &[(&str, &[u8])] = &[
+        (
+            "package-lock.json",
+            include_bytes!("../guest/package-lock.json"),
+        ),
+        ("network.py", include_bytes!("../guest/network.py")),
+        ("publication.py", include_bytes!("../guest/publication.py")),
+        ("serve.py", include_bytes!("../guest/serve.py")),
+    ];
+    FILES
+        .iter()
+        .all(|&(file, expected)| read(file).as_deref() == Some(expected))
+}
+
 fn boot(
     rt: &EmbeddedRuntime,
     name: &str,
@@ -251,31 +268,11 @@ fn boot(
     }
     if rt.is_running(name) {
         rt.connect_machine(name)?;
-        // Resumed jobs still have their original Python and Node modules
-        // loaded. Reboot the existing disks when the network protocol or tools
-        // changed, keeping ordinary resumes warm.
-        let changed = [
-            (
-                "package-lock.json",
-                include_bytes!("../guest/package-lock.json").as_slice(),
-            ),
-            (
-                "network.py",
-                include_bytes!("../guest/network.py").as_slice(),
-            ),
-            (
-                "publication.py",
-                include_bytes!("../guest/publication.py").as_slice(),
-            ),
-        ]
-        .into_iter()
-        .any(|(file, expected)| {
+        let compatible = resume_compatible(|file| {
             rt.read_file(name, &format!("/opt/debian/opt/lumi/{file}"))
-                .as_deref()
                 .ok()
-                != Some(expected)
         });
-        if changed {
+        if !compatible {
             stop_connected(rt, name)?;
         }
     }
@@ -370,19 +367,39 @@ pub fn operation(id: MachineId, action: Operation) -> Result<ExitCode> {
         Operation::Fork => println!("{}", branches::fork(&rt, id, name)?),
         Operation::DiscardFork => branches::discard_fork(&rt, name)?,
         Operation::CheckRecovery => branches::check_recovery(&rt, id)?,
+        // The host holds the exclusive workspace lock. Stop detached guests
+        // from a crashed process before accounting for new boots. Sleeping
+        // guests retain their checkpoint and need no reservation.
+        Operation::Reconcile => {
+            for record in rt.list_machines()? {
+                if record.name.starts_with("lumi-") && rt.is_running(&record.name) {
+                    rt.connect_machine(&record.name)?;
+                    stop_connected(&rt, &record.name)?;
+                }
+            }
+        }
         Operation::Pause => {
             rt.connect_machine(name)?;
             rt.pause_machine(name)?;
         }
-        Operation::Stop => {
-            if let Some(record) = rt.machine_record(name)? {
-                if record.paused_checkpoint.is_some() {
+        Operation::Stop | Operation::StopRunning => {
+            let record = rt.machine_record(name)?;
+            let paused = record
+                .as_ref()
+                .is_some_and(|r| r.paused_checkpoint.is_some());
+            if record.is_some() {
+                if action == Operation::Stop && paused {
                     rt.resume_machine_detached(name)?;
                 }
                 if rt.is_running(name) {
                     rt.connect_machine(name)?;
                     stop_connected(&rt, name)?;
                 }
+            }
+            if action == Operation::StopRunning {
+                // Report a retained checkpoint without resuming it. The pool
+                // must acquire a slot before it can flush a paused guest.
+                println!("{paused}");
             }
         }
         Operation::Agent => {
@@ -601,6 +618,17 @@ pub fn smoke() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warm_resume_requires_the_current_guest_server() {
+        let guest = Path::new(env!("CARGO_MANIFEST_DIR")).join("guest");
+        let current = |file: &str| fs::read(guest.join(file)).ok();
+        assert!(resume_compatible(current));
+        assert!(!resume_compatible(|file| match file {
+            "serve.py" => Some(b"old HTTP-only server".to_vec()),
+            _ => current(file),
+        }));
+    }
 
     #[test]
     fn missing_disks_and_missing_commits_require_recovery() {

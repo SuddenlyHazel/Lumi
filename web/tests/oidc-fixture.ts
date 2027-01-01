@@ -17,7 +17,7 @@ function encoded(value: object) {
   return Buffer.from(JSON.stringify(value)).toString('base64url')
 }
 
-export async function oidcFixture(dir: string) {
+export async function oidcFixture(dir: string, studio?: string) {
   const secret = randomUUID()
   const secretFile = join(dir, 'test-oidc-secret')
   await writeFile(secretFile, secret, { mode: 0o600 })
@@ -122,7 +122,7 @@ export async function oidcFixture(dir: string) {
   const reservation = createServer()
   const port = await listen(reservation)
   reservation.close()
-  const base = 'http://127.0.0.1:' + port
+  const base = studio ?? 'http://127.0.0.1:' + port
   const callback = base + '/auth/callback'
   const fixture = {
     base,

@@ -258,7 +258,7 @@ test('operators can review requests without owning any apps and keep edits acros
     project: meterId,
     title: 'Instruments',
     service: 'music',
-    protocol: 'udp',
+    protocol: 'tcp',
     port: 9001,
     reason: 'Connect a MIDI controller.',
     status: 'pending',
@@ -266,6 +266,7 @@ test('operators can review requests without owning any apps and keep edits acros
     draft: true,
     published: true,
     listening: false,
+    reserved: false,
   }
   let item: Omit<typeof pending, 'listen'> & { listen: string | null } = pending
   let operator = true
@@ -316,8 +317,15 @@ test('operators can review requests without owning any apps and keep edits acros
   await port.getByRole('button', { name: 'Approve' }).click()
   await expect(port).toContainText('Listening')
   await expect(port).toContainText('127.0.0.2:19999')
+  // The app was unpublished and the host now uses its approved TCP port.
+  item = { ...item, published: false, listening: false, reserved: true }
+  await dialog.getByRole('button', { name: 'Refresh' }).click()
+  await expect(port).toContainText('Blocked')
+  await expect(port).toContainText('approve a different host port')
+  await expect(port).not.toContainText('Opens on publication')
   await port.getByRole('button', { name: 'Revoke' }).click()
   await expect(port).toContainText('Revoked')
+  await expect(port.getByText('Review port')).toBeVisible()
   operator = false
   item = pending
   await dialog.getByRole('button', { name: 'Refresh' }).click()

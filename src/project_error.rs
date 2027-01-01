@@ -23,6 +23,9 @@ pub(crate) enum ProjectError {
         "Could not open {protocol} port {port}. Check the host address and whether the port is in use."
     )]
     PortUnavailable { protocol: &'static str, port: u16 },
+    #[cfg(feature = "microvm")]
+    #[error("All machines are busy. Wait a moment or stop an unused app and try again.")]
+    Capacity,
     #[error("{0}")]
     Unavailable(&'static str),
     #[error("Lumi could not complete this project operation. Please try again.")]
@@ -40,6 +43,8 @@ impl ProjectError {
             Self::PortUnavailable { .. } => StatusCode::CONFLICT,
             #[cfg(feature = "microvm")]
             Self::OperatorRequired => StatusCode::FORBIDDEN,
+            #[cfg(feature = "microvm")]
+            Self::Capacity => StatusCode::SERVICE_UNAVAILABLE,
             Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -72,7 +77,14 @@ impl From<anyhow::Error> for ProjectError {
 
 impl IntoResponse for ProjectError {
     fn into_response(self) -> Response {
-        (self.status(), self.to_string()).into_response()
+        let mut response = (self.status(), self.to_string()).into_response();
+        if self.status() == StatusCode::SERVICE_UNAVAILABLE {
+            response.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from_static("10"),
+            );
+        }
+        response
     }
 }
 

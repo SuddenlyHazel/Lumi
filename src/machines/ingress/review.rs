@@ -30,7 +30,7 @@ pub(in crate::machines) fn network_operators() -> HashSet<String> {
 
 impl Forwards {
     fn contains(&self, binding: Binding) -> bool {
-        self.0
+        self.entries
             .values()
             .flatten()
             .any(|f| (f.protocol, f.listen) == binding)
@@ -38,7 +38,7 @@ impl Forwards {
 
     fn with_approvals(mut self, site: &Workspace) -> Result<Self> {
         let mut bindings: HashSet<_> = self
-            .0
+            .entries
             .values()
             .flatten()
             .map(|f| (f.protocol, f.listen))
@@ -55,12 +55,20 @@ impl Forwards {
                 guest_port: Some(row.get(3)?),
                 listen: row.get::<_, String>(4)?.parse()?,
             };
+            // A listener may have moved since approval. Leave the decision in
+            // SQLite so an operator can revoke it from the running studio.
+            if self.is_reserved(forward.protocol, forward.listen) {
+                continue;
+            }
             ensure!(
                 valid_address(forward.listen)
                     && bindings.insert((forward.protocol, forward.listen)),
                 "A port in LUMI_FORWARDS_FILE conflicts with an approved port request."
             );
-            self.0.entry(forward.project).or_default().push(forward);
+            self.entries
+                .entry(forward.project)
+                .or_default()
+                .push(forward);
         }
         Ok(self)
     }
@@ -78,7 +86,12 @@ impl Pool {
             .storage(move |site| site.port_requests(None, (!operator).then_some(user.as_str())))
             .await?;
         for r in &mut records {
-            if let (true, Some(vm), Some(address)) = (r.published, r.vm, r.listen) {
+            let Some(address) = r.listen else { continue };
+            if self.0.forwards.is_reserved(r.request.protocol, address) {
+                r.reserved = true;
+                continue;
+            }
+            if let (true, Some(vm)) = (r.published, r.vm) {
                 let unit = self.0.units.lock().await.get(&vm).cloned();
                 if let Some(unit) = unit {
                     r.listening = unit
@@ -143,6 +156,9 @@ impl Pool {
                     record.draft || record.published,
                     ProjectError::Conflict("This service has changed. Check the current export.")
                 );
+                self.0
+                    .forwards
+                    .check_port(record.request.protocol, listen)?;
                 ensure!(
                     valid_address(listen),
                     ProjectError::BadRequest(

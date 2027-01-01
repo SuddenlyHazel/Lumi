@@ -28,6 +28,7 @@
   import PublishDialog from './PublishDialog.svelte'
   import {
     agentTurn,
+    pollPreview,
     request,
     projectRequest,
     previewURL,
@@ -126,6 +127,7 @@
   }
 
   let runtime = $state<Runtime>()
+  let previewExpired = $state(false)
   let runtimeError = $state('')
   let runtimeErrorId = $state<string>()
   let action = $state<RuntimeAction>()
@@ -165,13 +167,21 @@
       runtimeErrorId = undefined
     }
     try {
-      const state = await projectRequest<Runtime>(
-        project.id,
-        'runtime',
-        command ? { action: command } : undefined,
-      )
+      const state =
+        !command && signedIn && preview
+          ? await pollPreview(project.id)
+          : await projectRequest<Runtime>(
+              project.id,
+              'runtime',
+              command ? { action: command } : undefined,
+            )
       if (!mounted || token !== runtimeToken) return
       runtimeErrorId = undefined
+      previewExpired = state === null
+      if (!state) {
+        runtimeError = ''
+        return
+      }
       sleepingPage = state.state === 'suspended' && command !== 'suspend' ? preview : undefined
       runtime = state
       runtimeError =
@@ -436,7 +446,10 @@
             class="reload"
             title="Reload app"
             aria-label="Reload app"
-            onclick={() => reload++}
+            onclick={() => {
+              previewExpired = false
+              reload++
+            }}
           >
             <RotateCw size={17} />
           </button>
@@ -485,6 +498,10 @@
       <div class="feedback" role="status">
         <i></i>
         {changing === 'fork' ? 'Creating an independent copy…' : 'Undoing the last code change…'}
+      </div>
+    {:else if previewExpired && preview}
+      <div class="feedback" role="status">
+        Your session expired. Choose “Open app in new tab” to sign in, then choose “Reload app”.
       </div>
     {:else if warning}
       <div class="feedback">

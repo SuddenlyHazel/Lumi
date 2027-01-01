@@ -133,6 +133,7 @@ async fn queued_udp_is_bounded_and_cancelled_on_export_removal() -> Result<()> {
     )
     .await?;
     assert_eq!(drops(), 40);
+    assert_eq!(pool.sample().await.drops, 40);
     assert_eq!(unit.node.capacity.available_permits(), 64);
     assert!(!ports.listening());
     assert!(live.running.is_none());
@@ -424,5 +425,104 @@ async fn automatic_review_applies_once_and_keeps_operator_decisions() -> Result<
     assert_eq!(get("free")?.status, Status::Revoked);
     assert_eq!(get("file")?.status, Status::Denied);
     assert_eq!(get("taken")?.status, Status::Approved);
+    Ok(())
+}
+
+#[test]
+fn service_ports_cannot_claim_the_http_or_metrics_listener() {
+    let rules = Forwards {
+        reserved: vec![7842, 9091],
+        ..Default::default()
+    };
+    for port in [7842, 9091] {
+        let listen = SocketAddrV4::new(net::Ipv4Addr::LOCALHOST, port);
+        assert!(rules.check_port(Protocol::Tcp, listen).is_err());
+        assert!(rules.check_port(Protocol::Udp, listen).is_ok());
+    }
+}
+
+#[tokio::test]
+async fn a_saved_approval_on_a_newly_reserved_port_can_be_reassigned_after_restart() -> Result<()> {
+    use crate::ports::Status;
+    use crate::store::{App, Brief, Starter};
+    let dir = tempfile::tempdir()?;
+    let site = Workspace::open(dir.path())?;
+    let project = site.create_for(
+        Brief {
+            title: "Player".into(),
+            description: String::new(),
+            starter: Starter::Blank,
+        },
+        "alice",
+    )?;
+    let id = project.id;
+    let services = Config::parse(json!({"exports":{
+        "control":{"protocol":"tcp","port":9001},
+        "music":{"protocol":"udp","port":9000}
+    }}))?;
+    let mut app = App {
+        ready: true,
+        commit: Some("a".repeat(40)),
+        ..Default::default()
+    };
+    site.save_turn(
+        project,
+        &mut app,
+        TurnEvidence {
+            services,
+            ..Default::default()
+        },
+    )?
+    .unwrap();
+    let addr = "127.0.0.1:9091";
+    site.connect()?.execute(
+        "INSERT INTO port_requests(project,service,protocol,port,reason,status,listen)
+         VALUES(?1,'control','tcp',9001,'Remote','approved',?2),
+               (?1,'music','udp',9000,'Music','approved',?2)",
+        rusqlite::params![id, addr],
+    )?;
+
+    // Monitoring now owns TCP 9091. UDP on the same number is still available.
+    let mut pool = Pool::new(
+        site,
+        Forwards {
+            reserved: vec![9091],
+            ..Default::default()
+        },
+    );
+    Arc::get_mut(&mut pool.0)
+        .unwrap()
+        .network_operators
+        .insert("admin".into());
+    pool.restore_forwards().await?;
+    assert_eq!(
+        pool.preview_forwards(id).await?,
+        json!([mapping(id, addr, Protocol::Udp)])
+    );
+    let (_, records) = pool.requests("alice".into()).await?;
+    let blocked = records.iter().find(|r| r.reserved).unwrap();
+    assert_eq!(blocked.status, Status::Approved);
+    assert_eq!(blocked.request.service, "control");
+    assert!(!blocked.listening);
+    assert_eq!(blocked.listen, Some(addr.parse()?));
+    pool.review_port("admin", blocked.id, Decision::Revoke)
+        .await?;
+    let reassign = |listen| Decision::Approve {
+        listen,
+        expected: Status::Revoked,
+    };
+    assert!(
+        pool.review_port("admin", blocked.id, reassign(addr.parse()?))
+            .await
+            .is_err()
+    );
+    pool.review_port("admin", blocked.id, reassign("127.0.0.1:19001".parse()?))
+        .await?;
+    assert_eq!(
+        pool.preview_forwards(id).await?.as_array().unwrap().len(),
+        2
+    );
+    let (_, reassigned) = pool.requests("alice".into()).await?;
+    assert!(reassigned.iter().all(|r| !r.reserved));
     Ok(())
 }

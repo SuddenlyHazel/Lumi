@@ -366,13 +366,18 @@ async fn status(
 // Serve regular blobs from the accepted commit, never live guest paths.
 // Even direct navigation to a user-authored document gets an opaque origin.
 async fn preview(
+    Extension(auth): Extension<Auth>,
     State(site): State<Workspace>,
     Extension(reader): Extension<Reader>,
     Path((id, file)): Path<(MachineId, String)>,
     headers: axum::http::HeaderMap,
 ) -> Response {
     let host = headers[header::HOST].to_str().unwrap_or_default();
-    let root = format!("http://{host}/api/preview/{id}/");
+    let base = auth
+        .origin()
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("http://{host}"));
+    let root = format!("{base}/api/preview/{id}/");
     let policy = format!(
         "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' {root}; style-src 'unsafe-inline' {root}; img-src data: blob: {root}; font-src data: {root}; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
     );
@@ -452,13 +457,25 @@ pub(super) fn authority(req: &Request) -> Option<axum::http::uri::Authority> {
 
 // Refuse rebinding and cross-site requests, except for login navigations.
 // No shell, arbitrary filesystem route or model credentials are exposed here.
-async fn local(Extension(auth): Extension<Auth>, req: Request, next: Next) -> Response {
+async fn studio_request(Extension(auth): Extension<Auth>, req: Request, next: Next) -> Response {
     let headers = req.headers();
     let host = headers
         .get(header::HOST)
         .and_then(|s| s.to_str().ok())
         .unwrap_or_default();
-    let valid_host = authority(&req).is_some_and(|h| matches!(h.host(), "127.0.0.1" | "localhost"));
+    let hosted = auth.origin().is_some_and(|s| s.starts_with("https://"));
+    let scheme = if hosted { "https" } else { "http" };
+    let base = format!("{scheme}://{host}");
+    let valid_host = authority(&req).is_some_and(|h| {
+        if hosted {
+            auth.origin() == Some(base.as_str())
+        } else {
+            matches!(h.host(), "127.0.0.1" | "localhost")
+        }
+    });
+    if hosted && !req.method().is_safe() && !headers.contains_key(header::ORIGIN) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     // Opaque previews request classic scripts, styles and images cross-site.
     // Only read-only preview assets accept those subresource requests.
     let preview_asset = req.method() == axum::http::Method::GET
@@ -466,12 +483,10 @@ async fn local(Extension(auth): Extension<Auth>, req: Request, next: Next) -> Re
         && headers.get("sec-fetch-dest").is_some_and(|dest| {
             matches!(dest.as_bytes(), b"script" | b"style" | b"image" | b"font")
         });
-    let foreign = headers
-        .get(header::ORIGIN)
-        .is_some_and(|v| *v != format!("http://{host}"))
+    let foreign = headers.get(header::ORIGIN).is_some_and(|v| *v != base)
         || headers
             .get("sec-fetch-site")
-            .is_some_and(|v| v == "cross-site");
+            .is_some_and(|v| v == "cross-site" || (hosted && v == "same-site"));
     let navigation = req.method() == axum::http::Method::GET
         && auth.origin().is_some()
         && !headers.contains_key(header::ORIGIN)
@@ -484,7 +499,7 @@ async fn local(Extension(auth): Extension<Auth>, req: Request, next: Next) -> Re
         return StatusCode::FORBIDDEN.into_response();
     }
     if let Some(origin) = auth.origin()
-        && origin != format!("http://{host}")
+        && origin != base
     {
         if req.method() == axum::http::Method::GET && req.uri().path() == "/" {
             return axum::response::Redirect::to(&format!("{origin}/")).into_response();
@@ -594,7 +609,7 @@ fn router(site: Workspace, auth: Auth) -> Router {
         .fallback(get(asset))
         .with_state(site)
         .layer(DefaultBodyLimit::max(32768))
-        .layer(middleware::from_fn(local))
+        .layer(middleware::from_fn(studio_request))
         .layer(SetResponseHeaderLayer::overriding(
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
@@ -603,22 +618,47 @@ fn router(site: Workspace, auth: Auth) -> Router {
         .layer(middleware::from_fn(crate::telemetry::studio))
 }
 
-pub async fn serve(site: Workspace, port: u16) -> Result<()> {
+pub async fn serve(site: Workspace, config: crate::hosting::Config) -> Result<()> {
     // Only one server may manage a given set of VM disks and leases.
     let owner = std::fs::File::open(site.root())?;
     owner.try_lock().map_err(|e| {
         anyhow::anyhow!("Cannot lock the workspace. Is Lumi already serving this folder? {e}")
     })?;
-    let auth = Auth::configure(&site).await?;
+    if let Some(hosted) = &config.hosted {
+        hosted.log_routes();
+    }
+    let auth = Auth::configure(&site, &config).await?;
+    let port = config.listen.port();
     let sign_in = auth.origin().is_some();
     // Closing the channel interrupts guest streams on both app listeners.
     let (shutdown, mut draining) = tokio::sync::watch::channel(());
     #[cfg(feature = "microvm")]
-    let (listener, legacy) = crate::proxy::bind(site.root(), port).await?;
+    let (listener, legacy) = if config.hosted.is_some() {
+        (tokio::net::TcpListener::bind(config.listen).await?, None)
+    } else {
+        crate::proxy::bind(site.root(), port).await?
+    };
     #[cfg(not(feature = "microvm"))]
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     #[cfg(feature = "microvm")]
-    let pool = crate::machines::Pool::new(site.clone(), crate::machines::Forwards::load()?);
+    let (pool, readiness) = {
+        let monitor = crate::monitor::bind().await?;
+        let mut reserved = Vec::new();
+        if config.hosted.is_some() {
+            reserved.push(listener.local_addr()?.port());
+        }
+        if let Some(admin) = &monitor {
+            reserved.push(admin.port);
+        }
+        let limit = std::env::var_os("LUMI_MAX_RUNNING_MACHINES")
+            .map(|v| v.to_string_lossy().parse())
+            .transpose()
+            .context("Invalid LUMI_MAX_RUNNING_MACHINES.")?;
+        let forwards = crate::machines::Forwards::load(reserved)?;
+        let pool = crate::machines::Pool::new(site.clone(), forwards).with_limit(limit)?;
+        let readiness = crate::monitor::start(monitor, &site, pool.clone(), draining.clone());
+        (pool, readiness)
+    };
     #[cfg(feature = "microvm")]
     let routes = {
         let resolver = pool.clone();
@@ -636,6 +676,7 @@ pub async fn serve(site: Workspace, port: u16) -> Result<()> {
         )
         .await?;
         pool.launch().await?;
+        readiness.store(true, std::sync::atomic::Ordering::Release);
         routes
     };
     #[cfg(not(feature = "microvm"))]
@@ -645,16 +686,22 @@ pub async fn serve(site: Workspace, port: u16) -> Result<()> {
         sign_in,
         "Workspace ready"
     );
-    println!("Lumi is ready at http://{}", listener.local_addr()?);
-    let server = axum::serve(listener, routes)
-        .with_graceful_shutdown(async move {
-            use tokio::signal::unix::{SignalKind, signal};
-            let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
-            tokio::select! { _=tokio::signal::ctrl_c()=>(),_=term.recv()=>() }
-            tracing::info!("Shutting down Lumi");
-            drop(shutdown);
-        })
-        .into_future();
+    let url = config
+        .origin
+        .unwrap_or(format!("http://{}", listener.local_addr()?));
+    println!("Lumi is ready at {url}");
+    let server = axum::serve(
+        listener,
+        routes.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
+        tokio::select! { _=tokio::signal::ctrl_c()=>(),_=term.recv()=>() }
+        tracing::info!("Shutting down Lumi");
+        drop(shutdown);
+    })
+    .into_future();
     tokio::pin!(server);
     // A stalled HTTP client must not use up the service manager's entire
     // shutdown window. The VM pool still needs to persist routes and stop VMs.

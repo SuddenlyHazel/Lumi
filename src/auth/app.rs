@@ -3,9 +3,48 @@ use axum::http::Method;
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
+const MAX_LINKS: usize = 1024;
 const APP: &str = "__Host-lumi-app";
 
+/// A short opaque handle carries a destination across domains. Only the host
+/// knows the path, and only this machine can consume the handle.
+pub(super) struct Link {
+    project: MachineId,
+    target: String,
+    app_cookie: Option<String>,
+    pub(super) expires: Instant,
+}
+
+fn destination(uri: &axum::http::Uri) -> Option<String> {
+    let target = uri.path_and_query()?.as_str();
+    let path = uri.path().to_ascii_lowercase();
+    if target.len() > 4096
+        || !path.starts_with('/')
+        || path.starts_with("//")
+        || path.contains(['\\', '#'])
+        || path.starts_with("/lumi/_session")
+        || ["%2f", "%5c", "%25", "%2e", "%00", "%0d", "%0a"]
+            .iter()
+            .any(|s| path.contains(s))
+        || path.split('/').any(|part| matches!(part, "." | ".."))
+        || target.split('%').skip(1).any(|s| {
+            !s.as_bytes()
+                .get(..2)
+                .is_some_and(|b| b.iter().all(u8::is_ascii_hexdigit))
+        })
+    {
+        return None;
+    }
+    Some(target.to_owned())
+}
+
+#[derive(Deserialize)]
+pub struct Launch {
+    link: Option<String>,
+}
+
 pub(super) struct Ticket {
+    target: String,
     pub(super) grant: Grant,
     pub(super) expires: Instant,
 }
@@ -16,20 +55,59 @@ pub(super) struct Grant {
     revoke: watch::Sender<()>,
 }
 
+// Sign-in happens in a top-level tab. Allow the studio to frame only this
+// static recovery message, both at launch and if an open preview expires.
+fn expired_preview(p: &Provider) -> Response {
+    let policy = format!("default-src 'none'; frame-ancestors {}", p.origin);
+    (
+        StatusCode::UNAUTHORIZED,
+        [
+            (header::CONTENT_SECURITY_POLICY, policy.as_str()),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        "Your session expired. Choose “Open app in new tab” to sign in, then come back and choose “Reload app”.",
+    )
+        .into_response()
+}
+
 pub async fn launch(
     Extension(auth): Extension<Auth>,
     State(site): State<Workspace>,
     Extension(proxy): Extension<crate::proxy::Proxy>,
     Path(id): Path<MachineId>,
+    Query(Launch { link }): Query<Launch>,
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
     let Some(p) = &auth.0 else {
         return Err(StatusCode::NOT_FOUND);
     };
+    if let Some(key) = &link
+        && !p
+            .sessions()
+            .links
+            .get(key)
+            .is_some_and(|l| l.project == id && l.app_cookie.is_none())
+    {
+        return Err(StatusCode::GONE);
+    }
     let Some(user) = auth.user(&headers) else {
-        return Ok(begin(p, Some(id)));
+        if headers.get("sec-fetch-dest").is_some_and(|v| v == "iframe") {
+            return Ok(expired_preview(p));
+        }
+        return Ok(begin(p, Some((id, link))));
     };
-    let session = cookie(&headers, SESSION)
+    let target = match link {
+        Some(key) => {
+            p.sessions()
+                .links
+                .remove(&key)
+                .filter(|l| l.project == id && l.app_cookie.is_none())
+                .ok_or(StatusCode::GONE)?
+                .target
+        }
+        None => "/".to_owned(),
+    };
+    let session = cookie(&headers, p.cookie_name(SESSION))
         .ok_or(StatusCode::UNAUTHORIZED)?
         .to_owned();
     let ticket = token();
@@ -38,6 +116,7 @@ pub async fn launch(
     p.sessions().tickets.insert(
         ticket.clone(),
         Ticket {
+            target,
             grant: Grant {
                 session,
                 project: id,
@@ -65,13 +144,53 @@ pub async fn launch(
 fn redeem(p: &Provider, id: MachineId, req: &Request) -> Response {
     let reject = |reason: &'static str| {
         tracing::warn!(project_id = %id, reason, "App launch rejected");
-        StatusCode::UNAUTHORIZED.into_response()
+        (
+            StatusCode::UNAUTHORIZED,
+            [
+                (header::CACHE_CONTROL, "no-store"),
+                (header::REFERRER_POLICY, "no-referrer"),
+            ],
+            "This sign-in link has expired. Open the app from Lumi to sign in again.",
+        )
+            .into_response()
     };
+    // Confirm that the browser stored the cookie before navigating. A
+    // blocked cookie must not produce an endless app → studio → app loop.
+    if let Some(key) = req.uri().query().and_then(|q| q.strip_prefix("finish=")) {
+        let mut sessions = p.sessions();
+        let Some(link) = sessions.links.remove(key) else {
+            return reject("expired_launch");
+        };
+        let Some(expected) = link.app_cookie else {
+            return reject("invalid_launch");
+        };
+        if id != link.project
+            || cookie(req.headers(), APP) != Some(&expected)
+            || !sessions
+                .apps
+                .get(&expected)
+                .is_some_and(|grant| grant.project == id)
+        {
+            return (
+                StatusCode::UNAUTHORIZED,
+                "Allow cookies for this app, then open it again from Lumi.",
+            )
+                .into_response();
+        }
+        return (
+            [
+                (header::CACHE_CONTROL, "no-store"),
+                (header::REFERRER_POLICY, "origin"),
+            ],
+            Redirect::to(&link.target),
+        )
+            .into_response();
+    }
     let Some(key) = req.uri().query().and_then(|s| s.strip_prefix("ticket=")) else {
         return reject("missing_ticket");
     };
     let mut s = p.sessions();
-    let Some(Ticket { grant, .. }) = s.tickets.remove(key) else {
+    let Some(Ticket { grant, target, .. }) = s.tickets.remove(key) else {
         drop(s);
         return reject("invalid_or_expired_ticket");
     };
@@ -94,9 +213,27 @@ fn redeem(p: &Provider, id: MachineId, req: &Request) -> Response {
         .find(|(_, g)| g.session == grant.session && g.project == id)
         .map_or_else(token, |(k, _)| k.clone());
     s.apps.entry(key.clone()).or_insert(grant);
+    let target = if p.hosted.is_some() {
+        if s.links.len() >= MAX_LINKS {
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
+        }
+        let finish = token();
+        s.links.insert(
+            finish.clone(),
+            Link {
+                project: id,
+                target,
+                app_cookie: Some(key.clone()),
+                expires: Instant::now() + Duration::from_secs(30),
+            },
+        );
+        format!("/lumi/_session?finish={finish}")
+    } else {
+        target
+    };
     drop(s);
     tracing::debug!(project_id = %id, "App session established");
-    let mut response = Redirect::to("/").into_response();
+    let mut response = Redirect::to(&target).into_response();
     set_cookie(
         &mut response,
         APP,
@@ -171,13 +308,69 @@ impl AppAccess {
 }
 
 fn reserved(name: &str) -> bool {
-    matches!(name.trim(), APP | SESSION | BINDING)
+    matches!(
+        name.trim(),
+        APP | SESSION | BINDING | HOST_SESSION | HOST_BINDING
+    )
+}
+
+/// Only document navigations can start sign-in. In particular a fetch or
+/// WebSocket should see an authorization failure instead of login HTML.
+fn unauthenticated(p: &Provider, s: &mut Sessions, id: MachineId, req: &Request) -> Response {
+    let headers = req.headers();
+    let dest = headers.get("sec-fetch-dest");
+    if dest.is_some_and(|v| v == "iframe") {
+        return expired_preview(p);
+    }
+    if req.method() != Method::GET
+        || !dest.is_some_and(|v| v == "document")
+        || headers
+            .get("sec-fetch-mode")
+            .is_some_and(|v| v != "navigate")
+        || (req.uri().path() != "/" && p.hosted.is_none())
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "Open this app from Lumi to sign in.",
+        )
+            .into_response();
+    }
+    let mut url = format!("{}/auth/app/{id}", p.origin);
+    if p.hosted.is_some() {
+        let Some(target) = destination(req.uri()) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        if s.links.len() >= MAX_LINKS {
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
+        }
+        let key = token();
+        s.links.insert(
+            key.clone(),
+            Link {
+                project: id,
+                app_cookie: None,
+                target,
+                expires: Instant::now() + Duration::from_mins(10),
+            },
+        );
+        url.push_str("?link=");
+        url.push_str(&key);
+    }
+    (
+        [
+            (header::REFERRER_POLICY, "no-referrer"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        Redirect::to(&url),
+    )
+        .into_response()
 }
 
 impl Auth {
     pub fn revoke_app(&self, id: MachineId) {
         if let Some(p) = &self.0 {
             let mut sessions = p.sessions();
+            sessions.links.retain(|_, l| l.project != id);
             sessions.tickets.retain(|_, t| t.grant.project != id);
             sessions.apps.retain(|_, grant| grant.project != id);
         }
@@ -188,28 +381,13 @@ impl Auth {
             if req.uri().path() == "/lumi/_session" && req.method() == Method::GET {
                 return Err(redeem(p, id, req));
             }
-            let s = p.sessions();
+            let mut s = p.sessions();
             let session = cookie(req.headers(), APP)
                 .and_then(|key| s.apps.get(key))
                 .filter(|g| g.project == id)
                 .and_then(|g| Some((g, s.studio.get(&g.session)?)));
             let Some((grant, parent)) = session else {
-                if req.method() == Method::GET
-                    && req
-                        .headers()
-                        .get("sec-fetch-dest")
-                        .is_some_and(|v| v == "document")
-                    && req.uri().path() == "/"
-                {
-                    return Err(
-                        Redirect::to(&format!("{}/auth/app/{id}", p.origin)).into_response()
-                    );
-                }
-                return Err((
-                    StatusCode::UNAUTHORIZED,
-                    "Open this app from Lumi to sign in.",
-                )
-                    .into_response());
+                return Err(unauthenticated(p, &mut s, id, req));
             };
             let digest = Sha256::new()
                 .chain_update(id.as_bytes())
@@ -243,6 +421,23 @@ impl Auth {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn links_stay_on_one_app() {
+        for path in [
+            "//other.test/x",
+            "/a/%2Fbad",
+            "/x%5c",
+            "/lumi/_session",
+            "/a/../b",
+            "/%252f",
+            "/bad%",
+        ] {
+            assert_eq!(destination(&path.parse().unwrap()), None);
+        }
+        let ok = "/reports/last%20week?from=foo%2Fbar";
+        assert_eq!(destination(&ok.parse().unwrap()).as_deref(), Some(ok));
+    }
 
     #[test]
     fn only_app_cookies_and_verified_identity_reach_the_backend() {

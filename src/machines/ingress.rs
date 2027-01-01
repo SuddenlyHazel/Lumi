@@ -54,15 +54,39 @@ fn valid_address(addr: SocketAddrV4) -> bool {
 /// A snapshot of the operator's file and approved requests. Only the file
 /// is cached for the lifetime of the host.
 #[derive(Clone, Default)]
-pub(crate) struct Forwards(BTreeMap<MachineId, Vec<Forward>>);
+pub(crate) struct Forwards {
+    entries: BTreeMap<MachineId, Vec<Forward>>,
+    // Keep the HTTP and monitoring listeners out of all approval paths,
+    // including approvals saved before an operator changed the HTTP port.
+    reserved: Vec<u16>,
+}
 
 impl Forwards {
-    pub(crate) fn load() -> Result<Self> {
-        let Some(path) = std::env::var_os("LUMI_FORWARDS_FILE") else {
-            return Ok(Self::default());
+    pub(crate) fn load(reserved: Vec<u16>) -> Result<Self> {
+        let mut forwards = match std::env::var_os("LUMI_FORWARDS_FILE") {
+            None => Self::default(),
+            Some(path) => {
+                let raw = std::fs::read(path).context("Cannot read LUMI_FORWARDS_FILE.")?;
+                Self::parse(&raw).context("Check LUMI_FORWARDS_FILE.")?
+            }
         };
-        let raw = std::fs::read(path).context("Cannot read LUMI_FORWARDS_FILE.")?;
-        Self::parse(&raw).context("Check LUMI_FORWARDS_FILE.")
+        forwards.reserved = reserved;
+        for rule in forwards.entries.values().flatten() {
+            forwards.check_port(rule.protocol, rule.listen)?;
+        }
+        Ok(forwards)
+    }
+
+    fn is_reserved(&self, protocol: Protocol, address: SocketAddrV4) -> bool {
+        protocol == Protocol::Tcp && self.reserved.contains(&address.port())
+    }
+
+    fn check_port(&self, protocol: Protocol, address: SocketAddrV4) -> Result<()> {
+        ensure!(
+            !self.is_reserved(protocol, address),
+            ProjectError::Conflict("Lumi uses this TCP port. Choose another host port.")
+        );
+        Ok(())
     }
 
     fn parse(raw: &[u8]) -> Result<Self> {
@@ -78,7 +102,11 @@ impl Forwards {
                 bindings.insert((entry.protocol, entry.listen)),
                 "Duplicate host listener."
             );
-            forwards.0.entry(entry.project).or_default().push(entry);
+            forwards
+                .entries
+                .entry(entry.project)
+                .or_default()
+                .push(entry);
         }
         Ok(forwards)
     }
@@ -88,7 +116,7 @@ impl Forwards {
         project: MachineId,
         exports: &'a BTreeMap<String, Export>,
     ) -> impl Iterator<Item = (&'a Forward, u16)> {
-        self.0
+        self.entries
             .get(&project)
             .into_iter()
             .flatten()
@@ -132,7 +160,7 @@ impl Pool {
     /// operator from opening the studio to inspect or unpublish the app.
     pub(super) async fn restore_forwards(&self) -> Result<()> {
         let forwards = self.forwards().await?;
-        for &project in forwards.0.keys() {
+        for &project in forwards.entries.keys() {
             let Some((id, config)) = self
                 .storage(move |site| {
                     let Some(app) = site.publication(project)?.filter(|p| p.active) else {

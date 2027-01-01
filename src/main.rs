@@ -14,6 +14,7 @@ cfg_if::cfg_if! {
         mod connections;
         mod gateway;
         mod machines;
+        mod monitor;
         mod network;
         mod proxy;
         mod vm;
@@ -29,6 +30,7 @@ cfg_if::cfg_if! {
 }
 
 mod auth;
+mod hosting;
 mod http;
 mod identity;
 mod mcp;
@@ -55,10 +57,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
-    /// Serve Lumi on loopback with optional OpenID Connect sign-in.
+    /// Serve Lumi locally or behind a trusted HTTPS proxy.
     Serve {
-        #[arg(long, default_value_t = 7842)]
-        port: u16,
+        /// Local port (default 7842). For hosted access use LUMI_BIND.
+        #[arg(long)]
+        port: Option<u16>,
     },
     /// Serve project tools for a single project on standard input/output.
     Mcp {
@@ -86,7 +89,10 @@ fn run_service<F: Future<Output = Result<()>>>(
 fn main() -> Result<ExitCode> {
     let Cli { command, data_dir } = Cli::parse();
     match command {
-        Action::Serve { port } => run_service(&data_dir, |site| http::serve(site, port))?,
+        Action::Serve { port } => {
+            let config = hosting::Config::load(port)?;
+            run_service(&data_dir, |site| http::serve(site, config))?
+        }
         Action::Mcp { project } => run_service(&data_dir, |site| mcp::serve(site, project))?,
         Action::Doctor => {
             println!(

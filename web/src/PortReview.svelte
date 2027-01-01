@@ -53,7 +53,7 @@
   <div class="heading">
     <strong>{item.title} · {item.service}</strong>
     <span class={{ live: item.listening }}>
-      {item.listening ? 'Listening' : labels[item.status]}
+      {item.reserved ? 'Blocked' : item.listening ? 'Listening' : labels[item.status]}
     </span>
   </div>
   <small>
@@ -74,7 +74,7 @@
   {:else if item.automatic === 'blocked' && !stale}
     <p>Auto accept couldn’t assign this port. An operator can choose another address or port.</p>
   {/if}
-  {#if stale}
+  {#if stale && !item.reserved}
     <p>
       This service has changed or was removed. The port stays closed unless a matching version is
       published.
@@ -83,7 +83,12 @@
   {#if item.status === 'approved'}
     <p>
       <code>{item.listen}</code>
-      {#if !item.listening && !stale}
+      {#if item.reserved}
+        · Lumi now uses this TCP port. The app cannot receive connections here.
+        {#if operator && !stale}
+          Revoke this approval, then approve a different host port.
+        {/if}
+      {:else if !item.listening && !stale}
         {item.published
           ? ' · Closed. Check the host address and port availability.'
           : ' · Opens on publication.'}

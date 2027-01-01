@@ -89,6 +89,7 @@ export type PortRecord = PortRequest & {
   draft: boolean
   published: boolean
   listening: boolean
+  reserved: boolean
 }
 export type PortDecision =
   | { action: 'approve'; listen: string; expected: Exclude<PortRecord['status'], 'approved'> }
@@ -174,11 +175,16 @@ export function previewURL(projectId: string, frameSrc: Host['frameSrc'], raw: s
   try {
     const url = new URL(raw)
     if (
-      url.protocol === 'http:' &&
       url.origin !== window.location.origin &&
-      url.hostname === projectId + '.localhost' &&
-      url.port &&
-      frameSrc === 'http://*.localhost:' + url.port &&
+      ((url.protocol === 'http:' &&
+        url.hostname === projectId + '.localhost' &&
+        url.port &&
+        frameSrc === 'http://*.localhost:' + url.port) ||
+        (url.protocol === 'https:' &&
+          !url.port &&
+          /^[a-z2-7]{52}$/.test(projectId) &&
+          frameSrc?.startsWith('https://*.') &&
+          url.origin === frameSrc.replace('*', projectId))) &&
       !url.username &&
       !url.password &&
       url.pathname === '/' &&
@@ -189,6 +195,15 @@ export function previewURL(projectId: string, frameSrc: Host['frameSrc'], raw: s
   } catch {
     return undefined
   }
+}
+
+// A preview can outlive the studio session. Let the builder offer sign-in
+// without navigating away from the open app and any unsent chat text.
+export async function pollPreview(id: string): Promise<Runtime | null> {
+  const response = await fetch('/api/projects/' + id + '/runtime')
+  if (response.status === 401) return null
+  if (!response.ok) throw new RequestError('Could not check the app server.', response)
+  return response.json()
 }
 
 export async function projectRequest<T>(

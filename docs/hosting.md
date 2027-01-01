@@ -2,7 +2,7 @@
 
 The `lumi` executable includes the studio, database engine, and tools for each project’s virtual machine (VM). [Start Lumi](../README.md#start-lumi) as a regular user on x86-64 Linux with Kernel-based Virtual Machine (KVM) support.
 
-The studio listens on the Linux machine’s loopback address. By default, anyone who can reach Lumi can open every project, use saved connections, and run chat with the server’s OpenAI key. [Require sign-in](#require-sign-in-with-openid-connect) to keep each person’s drafts, connections, and usage private and let them [publish apps](../README.md#publish-an-app) for the workspace.
+By default the studio listens on the Linux machine’s loopback address. To give people a link they can open on their own devices, [set up HTTPS](#share-lumi-over-https). In a local workspace without sign-in, anyone who can reach Lumi can open every project, use saved connections, and run chat with the server’s OpenAI key. [Require sign-in](#require-sign-in-with-openid-connect) to keep each person’s drafts, connections, and usage private and let them [publish apps](../README.md#publish-an-app) for the workspace.
 
 If you already run a build with the message bus, keep its executable and data directory together. This build needs a [fresh workspace](development.md#run-a-development-workspace).
 
@@ -96,7 +96,30 @@ Open `LUMI_PUBLIC_URL` and select **Sign in**. After your provider sends you bac
 
 Select **Sign out** to end your session in Lumi and its apps. On a shared computer, sign out of your identity provider separately. Lumi keeps sessions in memory for up to 12 hours. Restarting Lumi ends all Lumi sessions.
 
-## Open Lumi on your laptop
+## Share Lumi over HTTPS
+
+Give the studio one hostname and each app its own origin. In this example people open `https://studio.example.org`. When they publish an app, Lumi assigns it a stable address under `*.apps.example.org` and serves the draft on a different hostname.
+
+1. Point both DNS names at your reverse proxy and issue a certificate covering the studio and the app wildcard. Choose a domain where other services don't share sensitive [parent-domain cookies](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Cookies) with apps. If your users run untrusted code, use a separate registrable domain for apps and test embedded previews with your browsers' cookie settings.
+2. [Register an OIDC client](#register-lumi-with-your-provider) with the exact callback `https://studio.example.org/auth/callback`. Set the issuer, client ID and secret file described above. Check the provider's access policy. Everyone admitted can spend from the server’s OpenAI key.
+3. Forward HTTPS on port 443 to the same private HTTP listener for both names. Preserve the original `Host`, replace client-supplied forwarding headers and set `X-Forwarded-Proto` to `https`. Allow WebSocket upgrades, stream responses without buffering, and allow time for a cold boot. Omit query strings from access logs. Login codes and single-use tickets travel there.
+4. Restrict the backend port to your proxy. Configure the IP address Lumi actually sees as the TCP peer. For a proxy on the same machine you can keep the listener and trusted peer on `127.0.0.1`.
+
+```sh
+export LUMI_BIND=192.0.2.10:7842
+export LUMI_PUBLIC_URL=https://studio.example.org
+export LUMI_APP_DOMAIN=apps.example.org
+export LUMI_TRUSTED_PROXIES=192.0.2.20
+./lumi serve --data-dir "$HOME/.lumi-hosted"
+```
+
+Replace the example addresses with your own. `LUMI_BIND` includes the port, so omit `--port`. Separate multiple trusted addresses or narrow CIDR ranges with commas. Hosted mode requires the full VM build and all three OIDC settings. If those are incomplete Lumi refuses to start.
+
+Open a draft, save a record in the preview, and open it in a new tab. Publish it, then open a link to a specific page in a second browser profile. Sign-in should return you to that page. Someone else's account can open the publication and cannot see your draft. If you get a 403 before sign-in, check the proxy peer, external scheme and Host header first.
+
+Keep a copy of your previous binary, workspace and settings before upgrading. If routing fails, close the proxy route and restore the last working settings. For an incompatible workspace, [restore a matching backup](#recover-a-workspace) in its own directory.
+
+## Open a local workspace over SSH
 
 Forward the studio port from the Linux machine to your laptop. The studio, app previews, published apps, and WebSockets all use that connection. Each app keeps its own hostname under `.localhost`.
 
@@ -108,7 +131,7 @@ ssh -N -L 127.0.0.1:7842:127.0.0.1:7842 user@server
 
 Keep the connection open and visit `http://127.0.0.1:7842`. With sign-in enabled, the local port and hostname in your browser must match `LUMI_PUBLIC_URL`. If VS Code chooses another local port, change it to the registered port.
 
-Publishing gives the app a stable link under `LUMI_PUBLIC_URL`. The web server still listens only on loopback. Each person using a different computer needs their own connection to that server. If the link starts with `http://127.0.0.1:7842`, forward that port before opening it.
+In this configuration published links start with the loopback studio address. Each person using a different computer needs their own connection to that server. If the link starts with `http://127.0.0.1:7842`, forward that port before opening it.
 
 If an old preview bookmark refuses to connect, reopen the project in Lumi and select **Open app in new tab**.
 
@@ -123,6 +146,9 @@ Set these variables in the environment that starts Lumi. Restart Lumi after chan
 | `LUMI_DATA_DIR` | `.lumi` in the working directory | Sets the workspace location. The `--data-dir` flag takes precedence. |
 | `LUMI_NETWORK_OPERATORS` | Unset | Comma-separated Lumi user IDs allowed to [review port requests](#review-requests-in-network) across the host. |
 | `LUMI_FORWARDS_FILE` | Unset | Reads [TCP and UDP port mappings](#forward-a-published-service) from a host JSON file at startup. |
+| `LUMI_MAX_RUNNING_MACHINES` | Unset | Sets a positive limit on [simultaneous VMs](#manage-vm-capacity). |
+| `LUMI_ADMIN_BIND` | Unset | Enables a [private monitoring listener](#monitor-the-host) on a specific IP and port. |
+| `LUMI_METRICS_TOKEN_FILE` | Unset | Path to the bearer token required when monitoring is enabled. |
 | `LUMI_IDLE_SECONDS` | `900` | Sets the idle timeout in seconds. Use `0` to disable automatic suspension. |
 | `LUMI_OPENAI_MODEL` | `gpt-6.3-astra` | Selects the chat model. |
 | `LUMI_REASONING_EFFORT` | `medium` | Sets the reasoning level. Choose a value the model supports. |
@@ -177,6 +203,8 @@ For LAN or VPN clients, bind the service to `0.0.0.0` inside the VM. Choose the 
 **Deny** declines a pending request. **Revoke** closes the approved listener and its connections immediately. Other ports stay open. Repeating the request leaves the decision in place. An operator can review it again.
 
 Approval covers one project, service name, protocol and guest port. Changing any of them requires a separate approval. Unpublishing or publishing a version without that exact export closes the listener. Publishing a matching version opens it again unless you revoked approval.
+
+If you move the studio or monitoring listener to a TCP port that an operator already approved, Lumi starts with that forwarding rule **Blocked**. In **Network**, revoke the approval and choose another host port. A UDP service can still use the same port number.
 
 ### Automatically accept new requests
 
@@ -244,6 +272,30 @@ export LUMI_OPENAI_RATES='{
 ```
 
 For a model with one price tier, omit `longContext`. Models without rates still show token counts when available.
+
+## Manage VM capacity
+
+Each VM has 2 vCPUs and 2 GiB of guest RAM. Leave room for the host, disk cache, and bursts of work such as installing packages or compressing checkpoints. Measure the busiest mix of apps you expect to run before raising the limit.
+
+A draft and its published copy can both run. Forking needs a temporary second VM too. Opening another tab on the same machine shares its existing slot. Keep at least one slot free if you expect to fork a running draft.
+
+An always-on draft keeps its slot across restarts, including when you rotate a connection or a boot fails. To free the slot, open **App server** and select **Stop**. Lumi refuses a limit smaller than the number of saved always-on drafts.
+
+At capacity, Lumi can suspend the least recently used idle VM early. The eligibility threshold is the idle timeout clamped to 2–60 seconds. Edits, active connections and always-on drafts prevent automatic suspension. Setting `LUMI_IDLE_SECONDS=0` also disables early suspension.
+
+When all slots are busy, the browser gets HTTP 503 with `Retry-After`. Wait for an edit or connection to finish, or stop an unused machine in **App server**. A raw TCP client needs to reconnect. A UDP sender must tolerate lost packets.
+
+## Monitor the host
+
+Set `LUMI_ADMIN_BIND` to a private address such as `127.0.0.1:9091` and `LUMI_METRICS_TOKEN_FILE` to a private file containing one random token. Keep this listener off both public routes. Restrict it to your collector and operators, including from guest egress.
+
+| Path | What it checks |
+| --- | --- |
+| `/healthz` | The HTTP runtime responds. |
+| `/readyz` | Startup completed, KVM is accessible and the server is accepting work. A full pool can still serve running apps. |
+| `/metrics` | Send the file contents as a bearer token. Prometheus can collect VM counts, wake latency, capacity refusals, HTTP activity, connections, UDP drops and disk usage. |
+
+Scrapes don't start machines. Compare `lumi_machines_reserved` with `lumi_machine_limit` to see how many slots are occupied, including boots and temporary guests. A zero limit means unlimited. Watch `lumi_workspace_available_bytes` for disk pressure. Checkpoint reuse measures shared data, so adding reused bytes to new bytes overstates disk growth.
 
 ## Memory and disk use
 
